@@ -1,0 +1,32 @@
+# 运行时数据（每台机器各不相同）
+state.json
+state.bak*.json
+action.json
+action-result.json
+refresh.flag
+overlay-config.json
+overlay-pos.json
+claude-signal.txt
+jump-request.json
+approval-decision.json
+
+# 日志
+*.log
+launchd.out.log
+launchd.err.log
+jump-plugin.log
+bridge.log
+
+# 编译产物（安装时由 swiftc 现场编译）
+overlay
+src/overlay
+*.pyc
+__pycache__/
+
+# 锁文件
+bridge.lock
+
+# 备份
+*.bak
+*.bak-*
+.DS_Store
