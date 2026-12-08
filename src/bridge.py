@@ -33,6 +33,8 @@ ACTION_RESULT = os.path.join(BASE, "action-result.json")
 LOG_FILE = os.path.join(BASE, "bridge.log")
 LOCK_FILE = os.path.join(BASE, "bridge.lock")
 LABEL = os.environ.get("DSH_OVERLAY_LABEL") or "com.local.dsh-session-overlay"
+# 信号文件保留在数据目录内（与敲敲猫 claude-signal.txt 解耦）
+SIGNAL_FILE = os.path.join(BASE, "claude-signal.txt")
 PLIST_PATH = os.path.join(HOME, "Library/LaunchAgents", LABEL + ".plist")
 PY = os.environ.get("DSH_OVERLAY_PY") or "/usr/bin/python3"
 OVERLAY = os.path.join(BASE, "overlay")
