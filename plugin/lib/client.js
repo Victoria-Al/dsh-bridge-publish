@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
         uiSession: svc(ctx, 'uiSession'),
         uiWorkspace: svc(ctx, 'uiWorkspace'),
       });
-      log('apply v3 (dynamic getSvc)');
+      log('apply v4 (inject gate for DSH 0.3.0)');
 
       let lastActionAt = 0;
       let lastStateSig = '';
@@ -158,7 +158,12 @@ window.__ModuleLoader__.load({
               options: v.options.slice(0, 3).map((o) => ({ optionId: o.optionId, name: o.name })),
             });
           }
-          out.sessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0));
+          // 运行中的优先，同类按最近活动倒序（与 overlay 展示顺序一致）
+          out.sessions.sort((a, b) => {
+            const ar = a.running ? 1 : 0, br = b.running ? 1 : 0;
+            if (ar !== br) return br - ar;
+            return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+          });
           if (out.sessions.length > 12) out.sessions.length = 12;
         } catch (e) {
           log('collect error', e && e.message);
@@ -299,6 +304,14 @@ window.__ModuleLoader__.load({
       }, NAME + ': poll');
     };
 
-    return { apply, inject: [], name: NAME };
+    // DSH 0.3.0 (Cordis 4.2.0) enforces a strict inject gate: services not
+    // declared here are unreachable via ctx.get() and throw
+    // "cannot get property ... without inject". Declare every service the
+    // client face reads so collect()/answerAction()/jump work again.
+    return {
+      apply,
+      inject: ['sessions', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace', 'connection'],
+      name: NAME,
+    };
   },
 });

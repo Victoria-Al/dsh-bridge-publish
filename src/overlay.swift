@@ -100,6 +100,7 @@ class Controller: NSObject {
     var anchor = "topRight"          // topRight | topLeft | bottomRight | bottomLeft | free
     var lockPosition = false
     var style = "border"             // border | transparent | plain
+    var blurView: NSVisualEffectView?
     var edgeCollapse = true
     var collapsed = false
     var expandedH: CGFloat = HEADER_H
@@ -135,6 +136,15 @@ class Controller: NSObject {
         stack.spacing = 4
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
         stack.translatesAutoresizingMaskIntoConstraints = false
+        // 透明主题的背景模糊层：垫在 stack 底下，由 applyStyle 按主题显隐
+        let blur = NSVisualEffectView(frame: host.bounds)
+        blur.material = .hudWindow
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.autoresizingMask = [.width, .height]
+        blur.isHidden = true
+        host.addSubview(blur)
+        blurView = blur
         host.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: host.leadingAnchor),
@@ -216,7 +226,8 @@ class Controller: NSObject {
         let next = WIDTH_PRESETS.first { $0 > cur + 1 } ?? WIDTH_PRESETS[0]
         W = next
         saveConfig()
-        rebuild(force: true)
+        // 尺寸切换只改宽度，保留当前位置；否则会重新锚定跳回边角。
+        rebuild(force: true, keepPosition: true)
     }
 
     func applyStyle() {
@@ -224,12 +235,14 @@ class Controller: NSObject {
         stackWidthConstraint?.constant = W
         h.wantsLayer = true
         let baseColor = NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.13, alpha: 0.93)
+        blurView?.isHidden = (style != "transparent")
         if style == "transparent" {
-            // 原透明版：圆角 + 12% 白边，但无填充色
+            // 透明版：圆角 + 12% 白边 + 截图同款深灰半透明底（#2B2B2B）+ 轻毛玻璃
+            blurView?.alphaValue = 0.3
             h.layer?.cornerRadius = 12
             h.layer?.borderWidth = 1
             h.layer?.borderColor = NSColor(white: 1, alpha: 0.12).cgColor
-            h.layer?.backgroundColor = nil
+            h.layer?.backgroundColor = NSColor(calibratedWhite: 40.0 / 255.0, alpha: 0.52).cgColor
             h.layer?.masksToBounds = true
             win.backgroundColor = .clear
         } else if style == "border" {
@@ -269,7 +282,8 @@ class Controller: NSObject {
         style = order[(idx + 1) % order.count]
         saveConfig()
         applyStyle()
-        rebuild(force: true)
+        // 主题切换也会影响 rebuild，同样保留当前位置，不重新锚定到边角。
+        rebuild(force: true, keepPosition: true)
     }
 
     func headerButton(_ title: String, _ action: Selector, highlight: Bool = false) -> NSButton {
@@ -394,12 +408,30 @@ class Controller: NSObject {
         return "\(mt) · \(STATE_TEXT[stt] ?? stt) · \(prog)"
     }
 
+    // 展开列表只显示最近 4 个会话：
+    // 运行中的优先（内部按最近活动倒序），不足 4 个时用最近活动过的空闲会话补齐。
+    func displaySessions(_ sessions: [[String: Any]]) -> [[String: Any]] {
+        let sorted = sessions.sorted { a, b in
+            let ar = a["running"] as? Bool ?? false
+            let br = b["running"] as? Bool ?? false
+            if ar != br { return ar }
+            let au = (a["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+            let bu = (b["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+            if au != bu { return au > bu }
+            return (a["id"] as? String ?? "") < (b["id"] as? String ?? "")
+        }
+        return Array(sorted.prefix(4))
+    }
+
     func structSig(_ sessions: [[String: Any]], _ offline: Bool, _ approvals: [[String: Any]]) -> String {
         var p: [String] = [offline ? "off" : "on"]
+        // 把展示顺序纳入签名：仅当「选中的 4 个会话或其顺序」变化时才重建，
+        // 避免 updatedAt 每次心跳变化都触发 rebuild。
+        p.append("ord:" + displaySessions(sessions).map { $0["id"] as? String ?? "" }.joined(separator: ","))
         for a in approvals {
             let opts = (a["options"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ",")
             let optIds = (a["options"] as? [[String: Any]] ?? []).compactMap { $0["optionId"] as? String }.joined(separator: ",")
-            p.append("apr:\(a["key"] ?? "")|\(a["ui"] ?? "")|\(a["toolName"] ?? "")|\(a["reason"] ?? "")|\(a["displayReason"] ?? "")|\(a["answered"] ?? false)|\(opts)|\(optIds)")
+            p.append("apr:\(a["key"] ?? "")|\(a["sessionId"] ?? "")|\(a["ui"] ?? "")|\(a["toolName"] ?? "")|\(a["reason"] ?? "")|\(a["displayReason"] ?? "")|\(a["answered"] ?? false)|\(opts)|\(optIds)")
         }
         for s in sessions {
             p.append("\(s["id"] ?? "")|\(s["state"] ?? "")|\(s["title"] ?? "")|\(s["model"] ?? "")|\(s["source"] ?? "")|\(s["running"] ?? false)")
@@ -457,12 +489,14 @@ class Controller: NSObject {
                 self.win.setFrameOrigin(NSPoint(x: self.dragOrigin.x + p.x - self.dragStart.x,
                                                 y: self.dragOrigin.y + p.y - self.dragStart.y))
                 self.isRepositioning = false
-                self.checkEdgeCollapse()
                 return nil
             }
             if self.dragging && event.type == .leftMouseUp {
                 if let row = self.pendingRow, !row.sessionId.isEmpty {
                     self.jump(to: row.sessionId, title: row.sessionTitle)
+                } else if event.clickCount >= 2 && !self.didDrag {
+                    // 双击窗口空白处展开/收起，与 ▾/▸ 按钮同一套逻辑（keepPosition 不跳边角）
+                    self.toggleCollapse()
                 }
                 self.pendingRow = nil
                 self.dragging = false
@@ -470,7 +504,6 @@ class Controller: NSObject {
                 // 单击会话行（didDrag=false）只跳转，窗口留在原地、不收起、不跳边角。
                 if !self.lockPosition && self.didDrag {
                     self.anchor = "free"
-                    self.checkEdgeCollapse()
                     self.savePos()
                 }
                 return nil
@@ -481,15 +514,6 @@ class Controller: NSObject {
 
     func savePos() {
         saveJSON(["x": Double(win.frame.origin.x), "y": Double(win.frame.origin.y), "anchor": anchor], posPath)
-    }
-
-    func checkEdgeCollapse() {
-        guard edgeCollapse && !collapsed, let scr = NSScreen.main else { return }
-        let f = scr.visibleFrame
-        let r = win.frame
-        let nearEdge = r.minX - f.minX < EDGE_COLLAPSE_PT || f.maxX - r.maxX < EDGE_COLLAPSE_PT ||
-                       r.minY - f.minY < EDGE_COLLAPSE_PT || f.maxY - r.maxY < EDGE_COLLAPSE_PT
-        if nearEdge { collapsed = true; saveConfig(); rebuild(force: true) }
     }
 
     func styleApprovalButton(_ b: ApprovalButton, allow: Bool) {
@@ -505,33 +529,11 @@ class Controller: NSObject {
         b.widthAnchor.constraint(lessThanOrEqualToConstant: 90).isActive = true
     }
 
-    func rebuild(force: Bool = false, keepPosition: Bool = false) {
-        guard let st = loadJSON(statePath) else { return }
-        let sessions = st["sessions"] as? [[String: Any]] ?? []
-        let offline = st["offline"] as? Bool ?? false
-        let approvals = st["approvals"] as? [[String: Any]] ?? []
-        let sig = structSig(sessions, offline, approvals)
-        if !force && sig == builtSig { return }
-        builtSig = sig
-        clear()
-
-        let runningCount = sessions.filter { $0["running"] as? Bool ?? false }.count
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.spacing = 6
-        header.addArrangedSubview(addLabel(offline ? "DSH · 未连接" : (runningCount > 0 ? "DSH · \(runningCount) 个运行中" : "DSH · 空闲"),
-                                          size: 12, weight: .semibold,
-                                          color: offline ? stateColor("error") : NSColor(calibratedWhite: 0.95, alpha: 1)))
-        header.addArrangedSubview(headerButton(lockPosition ? "🔒" : "🔓", #selector(toggleLock)))
-        header.addArrangedSubview(headerButton("◐", #selector(cycleStyle)))
-        header.addArrangedSubview(headerButton("⇔", #selector(cycleWidth)))
-        header.addArrangedSubview(headerButton(collapsed ? "▸" : "▾", #selector(toggleCollapse)))
-        stack.addArrangedSubview(header)
-        var height = HEADER_H
-        var shown = 0
-
-        if !collapsed {
-        for a in approvals.prefix(2) {
+    /// 渲染一组审批卡片到 stack，返回新增高度。
+    /// 按 sessionId 分组后放到所属会话行旁边，避免统一置顶让人误以为是第一个会话的审批。
+    func renderApprovalCards(_ list: [[String: Any]], into stack: NSStackView) -> CGFloat {
+        var added: CGFloat = 0
+        for a in list.prefix(2) {
             let ui = a["ui"] as? String ?? "A"
             let tool = (a["toolName"] as? String ?? "工具").trimmingCharacters(in: .whitespacesAndNewlines)
             let reasonText = (a["displayReason"] as? String ?? a["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -539,13 +541,13 @@ class Controller: NSObject {
             let badge = answered ? "✓ 已处理" : (ui == "B" ? "🔧 工具审批" : "⚠ 权限确认")
             stack.addArrangedSubview(addLabel(badge + " · " + tool, size: 11, weight: .semibold,
                                               color: NSColor(calibratedRed: 0.95, green: 0.76, blue: 0.42, alpha: 1), maxWidth: W - 24))
-            height += 24
+            added += 24
             if !reasonText.isEmpty {
                 let rl = addLabel(reasonText, size: 10, weight: .regular,
                                   color: NSColor(calibratedWhite: 0.88, alpha: 1), maxWidth: W - 24, lines: 2)
                 rl.maximumNumberOfLines = 2
                 stack.addArrangedSubview(rl)
-                height += 30
+                added += 30
             }
             let btnRow = NSStackView()
             btnRow.orientation = .horizontal
@@ -567,14 +569,60 @@ class Controller: NSObject {
                 }
             }
             stack.addArrangedSubview(btnRow)
-            height += 30
+            added += 30
         }
+        return added
+    }
 
-        for s in sessions {
+    func rebuild(force: Bool = false, keepPosition: Bool = false) {
+        guard let st = loadJSON(statePath) else { return }
+        let sessions = st["sessions"] as? [[String: Any]] ?? []
+        let offline = st["offline"] as? Bool ?? false
+        let approvals = st["approvals"] as? [[String: Any]] ?? []
+        let shownSessions = displaySessions(sessions)
+        let sig = structSig(sessions, offline, approvals)
+        if !force && sig == builtSig { return }
+        builtSig = sig
+        clear()
+
+        let runningCount = sessions.filter { $0["running"] as? Bool ?? false }.count
+        let header = NSStackView()
+        header.orientation = .horizontal
+        header.spacing = 6
+        header.addArrangedSubview(addLabel(offline ? "DSH · 未连接" : (runningCount > 0 ? "DSH · \(runningCount) 个运行中" : "DSH · 空闲"),
+                                          size: 12, weight: .semibold,
+                                          color: offline ? stateColor("error") : NSColor(calibratedWhite: 0.95, alpha: 1)))
+        header.addArrangedSubview(headerButton(lockPosition ? "🔒" : "🔓", #selector(toggleLock)))
+        header.addArrangedSubview(headerButton("◐", #selector(cycleStyle)))
+        header.addArrangedSubview(headerButton("⇔", #selector(cycleWidth)))
+        header.addArrangedSubview(headerButton(collapsed ? "▸" : "▾", #selector(toggleCollapse)))
+        stack.addArrangedSubview(header)
+        var height = HEADER_H
+        var shown = 0
+
+        if !collapsed {
+        // 审批按所属会话分组：卡片紧贴对应会话行，不再统一堆在最上方。
+        // sessionId 缺失或对应会话未进入展示列表时，仍置顶兜底，避免漏显。
+        let shownIds = Set(shownSessions.compactMap { $0["id"] as? String })
+        var approvalsBySid: [String: [[String: Any]]] = [:]
+        var orphanApprovals: [[String: Any]] = []
+        for a in approvals {
+            let sid = a["sessionId"] as? String ?? ""
+            if sid.isEmpty || !shownIds.contains(sid) {
+                orphanApprovals.append(a)
+            } else {
+                approvalsBySid[sid, default: []].append(a)
+            }
+        }
+        height += renderApprovalCards(orphanApprovals, into: stack)
+
+        for s in shownSessions {
             let sid = s["id"] as? String ?? ""
+            // 该会话的审批卡片放在会话信息行上方，位置与所属会话一致。
+            height += renderApprovalCards(approvalsBySid[sid] ?? [], into: stack)
             let qs = s["questions"] as? [[String: Any]] ?? []
 
-            if !qs.isEmpty && shown < 3 {
+            if !qs.isEmpty && shown < 4 {
                 // group by callId, render the first pending batch fully
                 var order: [String] = []
                 var groups: [String: [[String: Any]]] = [:]
@@ -636,7 +684,7 @@ class Controller: NSObject {
                 }
             }
 
-            if shown >= 3 { break }
+            if shown >= 4 { break }
             shown += 1
             let stt = s["state"] as? String ?? "idle"
             let title = s["title"] as? String ?? "untitled"

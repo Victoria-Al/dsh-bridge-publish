@@ -22,7 +22,7 @@
 | 项 | 要求 |
 |---|---|
 | 系统 | macOS（验证于 macOS 15 / Apple Silicon） |
-| DSH | 0.2.2-rc.5（插件 API 绑定此版本；升级 DSH 后若失效见下方回滚） |
+| DSH | 0.3.0-rc.1（已在 0.3.0-rc.1 验证；client 插件显式声明 `inject` 服务以兼容 Cordis 4.2.0 的 inject gate。升级 DSH 后若失效见下方回滚） |
 | Swift | `swiftc`（安装 Xcode Command Line Tools：`xcode-select --install`） |
 | Python | Python 3（系统自带 `/usr/bin/python3` 即可） |
 | NTR（可选） | 若要支持 B 类工具审批，需安装 `dsh-ntr` 插件；未装则 A/C 类仍可用、B 类不显示 |
@@ -98,6 +98,7 @@ uiWorkspace.openSession(id) <──GET /pending── <── jump-request.json�
 ## 已知限制
 
 - 采集/代答/跳转依赖 DSH 插件 API（`ctx.sessions` / `PendingApproval` / `uiWorkspace.openSession`），DSH 大版本升级后可能失效 → 用 `uninstall.py` 回滚，bridge.py 会自动恢复外部采集 fallback。
+- **DSH 0.3.0+（Cordis 4.2.0+）启用严格 `inject` gate**：client 插件必须在返回对象里显式声明所用服务（`sessions` / `uiSession` / `uiSession.sessionStatus` / `uiWorkspace` / `connection`），否则访问会抛 `cannot get property "…" without inject`，导致采集为空。本版本已声明；若未来 DSH 再次调整服务名，表现为心跳 `plugin-mode.flag` 中 `offline:true` / `kinds` 含 `without inject`。
 - B 类审批依赖 `dsh-ntr` 插件：未安装该插件时 B 类卡片不显示；与 dsh-ntr 自带审批卡**先到者赢**（两边都能代答同一个 requestId，后到的会收到 `unknown_request`）。
 - 悬浮窗只对「DSH 进程存活期间」有意义：DSH 未运行时没有会话数据可显示（窗口会隐藏）。
 - `seq` 显示为会话轮次数（`sessionStats.turns`）：client 侧 projection 不暴露事件序号（真正的 `asOfSeq` 只在 host RPC），故用轮次作为进度近似。
