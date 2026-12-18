@@ -113,6 +113,11 @@ class Controller: NSObject {
     var pendingRow: SessionRowView?
     var pressPoint: NSPoint = .zero
     var tickCount = 0
+    var runStart: [String: Date] = [:]   // 运行时长本地计时：sessionId -> 本轮开始 running 的时间
+    // 已为哪些审批自动展开过：避免用户手动收起后，同一审批反复强制展开
+    var autoExpandedFor = Set<String>()
+    var expanded = false                 // 列表展开态：临时态，不写入配置
+    var preExpandOrigin: NSPoint?        // 列表展开前的窗口原点，收起时恢复
 
     func key(_ sid: String, _ callId: String, _ qid: String) -> String { "\(sid)|\(callId)|\(qid)" }
 
@@ -242,7 +247,7 @@ class Controller: NSObject {
             h.layer?.cornerRadius = 12
             h.layer?.borderWidth = 1
             h.layer?.borderColor = NSColor(white: 1, alpha: 0.12).cgColor
-            h.layer?.backgroundColor = NSColor(calibratedWhite: 40.0 / 255.0, alpha: 0.52).cgColor
+            h.layer?.backgroundColor = NSColor(calibratedWhite: 40.0 / 255.0, alpha: 0.72).cgColor
             h.layer?.masksToBounds = true
             win.backgroundColor = .clear
         } else if style == "border" {
@@ -265,8 +270,54 @@ class Controller: NSObject {
 
     @objc func toggleCollapse() {
         collapsed = !collapsed
+        expanded = false
+        preExpandOrigin = nil
         saveConfig()
         rebuild(force: true, keepPosition: true)
+    }
+
+    @objc func toggleExpanded() {
+        guard !collapsed else { return }
+        if !expanded { preExpandOrigin = win.frame.origin }
+        let topY = win.frame.maxY
+        expanded.toggle()
+        rebuild(force: true, keepPosition: true)
+        isRepositioning = true
+        if expanded {
+            win.setFrameOrigin(expandOrigin(topY: topY, height: win.frame.height))
+        } else {
+            if let o = preExpandOrigin { win.setFrameOrigin(o) }
+            preExpandOrigin = nil
+        }
+        isRepositioning = false
+    }
+
+    /// 展开态定位：顶边固定、向下生长；只有当新底边会掉出「顶边所在屏幕」的可见区时，
+    /// 才改为底边贴该屏可见区底部、向上生长。任何情况下都不把窗口挪到另一块屏幕。
+    func expandOrigin(topY: CGFloat, height h: CGFloat) -> NSPoint {
+        let x = win.frame.origin.x
+        var y = topY - h
+        let screens = NSScreen.screens
+        // 顶边所在屏幕优先；顶边落在屏幕缝隙时，取与窗口交集面积最大的那块。
+        let topPoint = NSPoint(x: x + W / 2, y: topY - 1)
+        func overlap(_ s: NSScreen) -> CGFloat {
+            let r = s.visibleFrame.intersection(win.frame)
+            if r.isNull || r.isEmpty { return 0 }
+            return r.width * r.height
+        }
+        let owner = screens.first { $0.visibleFrame.contains(topPoint) }
+            ?? screens.max(by: { overlap($0) < overlap($1) })
+        if let f = owner?.visibleFrame {
+            if y < f.minY + 2 {
+                // 向下生长会掉出该屏可见区：底边贴底，改为向上生长
+                y = f.minY + 2
+            }
+            if y + h > f.maxY - 2 {
+                // 窗口比可见区还高（多行 + 审批卡）：兜底夹回屏内
+                y = max(f.minY + 2, f.maxY - h - 2)
+            }
+        }
+        return NSPoint(x: x, y: y)
     }
 
     @objc func toggleLock() {
@@ -290,8 +341,20 @@ class Controller: NSObject {
         let b = NSButton(title: title, target: self, action: action)
         b.isBordered = false
         b.font = NSFont.systemFont(ofSize: 12)
-        b.contentTintColor = NSColor(calibratedWhite: 0.6, alpha: 1)
+        b.contentTintColor = NSColor(calibratedWhite: 0.85, alpha: 1)
         b.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        return b
+    }
+
+    /// 列表提示行按钮（「还有 N 个会话未显示 · 点击展开」/「收起（共 N 个会话）」）：
+    /// 无边框、左对齐，正文视觉重量与原先的提示标签一致。
+    func hintButton(_ title: String, _ action: Selector) -> NSButton {
+        let b = NSButton(title: title, target: self, action: action)
+        b.isBordered = false
+        b.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        b.contentTintColor = NSColor(calibratedWhite: 0.6, alpha: 1)
+        b.alignment = .left
+        b.widthAnchor.constraint(lessThanOrEqualToConstant: W - 24).isActive = true
         return b
     }
 
@@ -401,17 +464,52 @@ class Controller: NSObject {
     func metaText(_ s: [String: Any]) -> String {
         let stt = s["state"] as? String ?? "idle"
         let src = s["source"] as? String ?? ""
-        let model = (s["model"] as? String ?? "").isEmpty ? "未知模型" : (s["model"] as? String ?? "")
+        let rawModel = (s["model"] as? String ?? "").isEmpty ? "未知模型" : (s["model"] as? String ?? "")
+        let head = rawModel.components(separatedBy: "@").first ?? rawModel
+        let baseModel = head.isEmpty ? rawModel : head
+        let model = baseModel.count > 14 ? String(baseModel.prefix(13)) + "…" : baseModel
         let mt = src == "heartbeat" ? "心跳源（RPC 未连）" : model
-        let prog = src == "heartbeat" ? "运行 \(fmtRun(s["elapsed"]))"
-            : "seq \(s["seq"] as? Int ?? 0) · \(fmtTok(s["tokens"])) tok · 运行 \(fmtRun(s["elapsed"]))"
-        return "\(mt) · \(STATE_TEXT[stt] ?? stt) · \(prog)"
+        var parts: [String] = [mt, STATE_TEXT[stt] ?? stt]
+        if let sid = s["id"] as? String, (s["running"] as? Bool ?? false), let start = runStart[sid] {
+            // 不足 1 秒不显示，避免出现「运行 0s」这种看起来像假数据的读数。
+            let secs = Int(Date().timeIntervalSince(start))
+            if secs >= 1 { parts.append("运行 \(fmtRun(secs))") }
+        }
+        if src != "heartbeat" {
+            parts.append("seq \(s["seq"] as? Int ?? 0)")
+            parts.append("\(fmtTok(s["tokens"])) tok")
+        }
+        return parts.joined(separator: " · ")
     }
 
-    // 展开列表只显示最近 4 个会话：
-    // 运行中的优先（内部按最近活动倒序），不足 4 个时用最近活动过的空闲会话补齐。
-    func displaySessions(_ sessions: [[String: Any]]) -> [[String: Any]] {
-        let sorted = sessions.sorted { a, b in
+    // 「主会话/独立行」判定：parentId 为空、父不在本次列表、或父本身不是主会话
+    // （多层子会话按独立行处理，绝不丢行）。depth 上限兜底防 parentId 成环。
+    func isPrimarySession(_ s: [String: Any], byId: [String: [String: Any]], depth: Int = 0) -> Bool {
+        let pid = s["parentId"] as? String ?? ""
+        if pid.isEmpty { return true }
+        guard let p = byId[pid] else { return true }
+        if depth >= 8 { return true }
+        return !isPrimarySession(p, byId: byId, depth: depth + 1)
+    }
+
+    func sessionsById(_ sessions: [[String: Any]]) -> [String: [String: Any]] {
+        var m: [String: [String: Any]] = [:]
+        for s in sessions { if let id = s["id"] as? String { m[id] = s } }
+        return m
+    }
+
+    // 分组排序：主会话（parentId 为空，或父会话不在本次列表里）按 running 优先 →
+    // updatedAt 倒序 → id 升序；每个主会话后面紧跟它的子会话（按 spawnAt 升序，
+    // 缺失/非数值时回退 updatedAt 升序 → id 升序，有 spawnAt 的排在前面）。
+    func orderedSessions(_ sessions: [[String: Any]]) -> [[String: Any]] {
+        let byId = sessionsById(sessions)
+        func parentId(_ s: [String: Any]) -> String { s["parentId"] as? String ?? "" }
+        func isPrimary(_ s: [String: Any]) -> Bool { isPrimarySession(s, byId: byId) }
+        func spawnAt(_ s: [String: Any]) -> Double? {
+            guard let n = s["spawnAt"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+            return n.doubleValue
+        }
+        let primary = sessions.filter(isPrimary).sorted { a, b in
             let ar = a["running"] as? Bool ?? false
             let br = b["running"] as? Bool ?? false
             if ar != br { return ar }
@@ -420,11 +518,44 @@ class Controller: NSObject {
             if au != bu { return au > bu }
             return (a["id"] as? String ?? "") < (b["id"] as? String ?? "")
         }
-        return Array(sorted.prefix(4))
+        var childrenByParent: [String: [[String: Any]]] = [:]
+        for s in sessions where !isPrimary(s) {
+            childrenByParent[parentId(s), default: []].append(s)
+        }
+        var ordered: [[String: Any]] = []
+        for p in primary {
+            ordered.append(p)
+            let children = (childrenByParent[p["id"] as? String ?? ""] ?? []).sorted { a, b in
+                let asAt = spawnAt(a)
+                let bsAt = spawnAt(b)
+                if let x = asAt, let y = bsAt {
+                    if x != y { return x < y }
+                } else if asAt != nil {
+                    return true
+                } else if bsAt != nil {
+                    return false
+                }
+                let au = (a["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+                let bu = (b["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+                if au != bu { return au < bu }
+                return (a["id"] as? String ?? "") < (b["id"] as? String ?? "")
+            }
+            ordered.append(contentsOf: children)
+        }
+        return ordered
+    }
+
+    // 默认只显示最近 4 个主会话（含父不在列表里的子会话）；分组子会话只在展开态显示。
+    func displaySessions(_ sessions: [[String: Any]]) -> [[String: Any]] {
+        let ordered = orderedSessions(sessions)
+        if expanded { return ordered }
+        let byId = sessionsById(sessions)
+        return Array(ordered.filter { isPrimarySession($0, byId: byId) }.prefix(4))
     }
 
     func structSig(_ sessions: [[String: Any]], _ offline: Bool, _ approvals: [[String: Any]]) -> String {
         var p: [String] = [offline ? "off" : "on"]
+        p.append("exp:\(expanded)")
         // 把展示顺序纳入签名：仅当「选中的 4 个会话或其顺序」变化时才重建，
         // 避免 updatedAt 每次心跳变化都触发 rebuild。
         p.append("ord:" + displaySessions(sessions).map { $0["id"] as? String ?? "" }.joined(separator: ","))
@@ -434,7 +565,7 @@ class Controller: NSObject {
             p.append("apr:\(a["key"] ?? "")|\(a["sessionId"] ?? "")|\(a["ui"] ?? "")|\(a["toolName"] ?? "")|\(a["reason"] ?? "")|\(a["displayReason"] ?? "")|\(a["answered"] ?? false)|\(opts)|\(optIds)")
         }
         for s in sessions {
-            p.append("\(s["id"] ?? "")|\(s["state"] ?? "")|\(s["title"] ?? "")|\(s["model"] ?? "")|\(s["source"] ?? "")|\(s["running"] ?? false)")
+            p.append("\(s["id"] ?? "")|\(s["state"] ?? "")|\(s["title"] ?? "")|\(s["model"] ?? "")|\(s["source"] ?? "")|\(s["running"] ?? false)|\(s["parentId"] ?? "")|\(s["parentTitle"] ?? "")|\(s["agentName"] ?? "")|\(s["origin"] ?? "")")
             for q in (s["questions"] as? [[String: Any]] ?? []) {
                 let opts = (q["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }.joined(separator: ",")
                 p.append("q:\(q["callId"] ?? "")|\(q["id"] ?? "")|\(q["state"] ?? "")|\(q["multiSelect"] ?? false)|\(q["question"] ?? "")|\(opts)")
@@ -504,6 +635,8 @@ class Controller: NSObject {
                 // 单击会话行（didDrag=false）只跳转，窗口留在原地、不收起、不跳边角。
                 if !self.lockPosition && self.didDrag {
                     self.anchor = "free"
+                    // 展开态下用户拖动过：收起时留在拖到的位置，而不是跳回展开前的原点。
+                    if self.expanded { self.preExpandOrigin = self.win.frame.origin }
                     self.savePos()
                 }
                 return nil
@@ -531,6 +664,17 @@ class Controller: NSObject {
 
     /// 渲染一组审批卡片到 stack，返回新增高度。
     /// 按 sessionId 分组后放到所属会话行旁边，避免统一置顶让人误以为是第一个会话的审批。
+    /// 估算文本在给定宽度下的行数（上限 cap），用于审批理由自适应高度。
+    func approxLines(_ text: String, size: CGFloat, width: CGFloat, cap: Int) -> Int {
+        let font = NSFont.systemFont(ofSize: size, weight: .regular)
+        let rect = (text as NSString).boundingRect(
+            with: NSSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font], context: nil)
+        let lh = max(1, font.ascender - font.descender + font.leading)
+        return max(1, min(cap, Int(ceil(rect.height / lh))))
+    }
+
     func renderApprovalCards(_ list: [[String: Any]], into stack: NSStackView) -> CGFloat {
         var added: CGFloat = 0
         for a in list.prefix(2) {
@@ -543,11 +687,15 @@ class Controller: NSObject {
                                               color: NSColor(calibratedRed: 0.95, green: 0.76, blue: 0.42, alpha: 1), maxWidth: W - 24))
             added += 24
             if !reasonText.isEmpty {
+                // 行数按内容自适应（上限 8 行），避免长审批理由被截成省略号看不到
+                let cap = 8
+                let n = approxLines(reasonText, size: 10, width: W - 24, cap: cap)
                 let rl = addLabel(reasonText, size: 10, weight: .regular,
-                                  color: NSColor(calibratedWhite: 0.88, alpha: 1), maxWidth: W - 24, lines: 2)
-                rl.maximumNumberOfLines = 2
+                                  color: NSColor(calibratedWhite: 0.88, alpha: 1), maxWidth: W - 24, lines: n)
+                rl.maximumNumberOfLines = n
+                rl.lineBreakMode = .byWordWrapping
                 stack.addArrangedSubview(rl)
-                added += 30
+                added += CGFloat(n) * 14 + 8
             }
             let btnRow = NSStackView()
             btnRow.orientation = .horizontal
@@ -597,8 +745,8 @@ class Controller: NSObject {
         header.addArrangedSubview(headerButton("⇔", #selector(cycleWidth)))
         header.addArrangedSubview(headerButton(collapsed ? "▸" : "▾", #selector(toggleCollapse)))
         stack.addArrangedSubview(header)
-        var height = HEADER_H
         var shown = 0
+        let limit = expanded ? sessions.count : 4
 
         if !collapsed {
         // 审批按所属会话分组：卡片紧贴对应会话行，不再统一堆在最上方。
@@ -614,15 +762,16 @@ class Controller: NSObject {
                 approvalsBySid[sid, default: []].append(a)
             }
         }
-        height += renderApprovalCards(orphanApprovals, into: stack)
+        _ = renderApprovalCards(orphanApprovals, into: stack)
+        let byId = sessionsById(sessions)
 
         for s in shownSessions {
             let sid = s["id"] as? String ?? ""
             // 该会话的审批卡片放在会话信息行上方，位置与所属会话一致。
-            height += renderApprovalCards(approvalsBySid[sid] ?? [], into: stack)
+            _ = renderApprovalCards(approvalsBySid[sid] ?? [], into: stack)
             let qs = s["questions"] as? [[String: Any]] ?? []
 
-            if !qs.isEmpty && shown < 4 {
+            if !qs.isEmpty && shown < limit {
                 // group by callId, render the first pending batch fully
                 var order: [String] = []
                 var groups: [String: [[String: Any]]] = [:]
@@ -643,7 +792,6 @@ class Controller: NSObject {
                                             color: NSColor(calibratedRed: 0.95, green: 0.76, blue: 0.42, alpha: 1),
                                             maxWidth: W - 24, lines: 2)
                         stack.addArrangedSubview(head)
-                        height += 30
                         for o in (q["options"] as? [[String: Any]] ?? []).prefix(5) {
                             let label = o["label"] as? String ?? ""
                             let b = OptionButton(title: (sel.contains(label) ? "✓ " : "") + label,
@@ -658,7 +806,6 @@ class Controller: NSObject {
                             b.selected = sel.contains(label)
                             styleOption(b)
                             stack.addArrangedSubview(b)
-                            height += 28
                         }
                     }
                     if !singleSimple {
@@ -679,32 +826,71 @@ class Controller: NSObject {
                         sb.heightAnchor.constraint(equalToConstant: 26).isActive = true
                         sb.widthAnchor.constraint(equalToConstant: 110).isActive = true
                         stack.addArrangedSubview(sb)
-                        height += 30
                     }
                 }
             }
 
-            if shown >= 4 { break }
+            if shown >= limit { break }
             shown += 1
             let stt = s["state"] as? String ?? "idle"
-            let title = s["title"] as? String ?? "untitled"
-            let tl = addLabel(title, size: 12, weight: .semibold, color: NSColor(calibratedWhite: 0.95, alpha: 1), maxWidth: W - 24)
-            let ml = addLabel(metaText(s), size: 10, weight: .regular, color: stateColor(stt), maxWidth: W - 24)
+            let rawTitle = s["title"] as? String ?? "untitled"
+            let sidFull = s["id"] as? String ?? ""
+            let sidPrefix = String(sidFull.prefix(6))
+            let parentId = s["parentId"] as? String ?? ""
+            let parentTitle = s["parentTitle"] as? String ?? ""
+            let agentName = s["agentName"] as? String ?? ""
+            let isChild = !parentId.isEmpty
+            // 只有「直接挂在主会话下」的子会话才缩进并只显示 agentName；
+            // 父不在列表、或父本身是子会话（多层）时按独立行处理，保留完整归属行。
+            let isGroupedChild = isChild && !isPrimarySession(s, byId: byId)
+            let indent: CGFloat = isGroupedChild ? 12 : 0
+            let labelWidth = W - 24 - indent
+            // 插件端在会话没有标题时会把 id 当标题回填（client.js: text(s.title) || id），
+            // 所以「标题 == id」和「标题是完整 UUID」都按未命名处理。
+            let isIdFallback = !sidFull.isEmpty && rawTitle == sidFull
+            let isUUID = rawTitle.range(of: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", options: .regularExpression) != nil
+            let title = (rawTitle.isEmpty || isUUID || isIdFallback) ? (sidPrefix.isEmpty ? "未命名会话" : "未命名会话 · \(sidPrefix)") : rawTitle
+            let tl = addLabel(isChild ? "↳ " + title : title, size: 12, weight: .semibold, color: NSColor(calibratedWhite: 0.95, alpha: 1), maxWidth: labelWidth)
+            let ml = addLabel(metaText(s), size: 10, weight: .regular, color: stateColor(stt), maxWidth: labelWidth)
             metaLabels[sid] = ml
-            let row = SessionRowView(views: [tl, ml])
+            var rowViews: [NSView] = [tl]
+            if isGroupedChild {
+                // 父行在同屏：只显示 agentName（空则不显示第二行）。
+                if !agentName.isEmpty {
+                    rowViews.append(addLabel(agentName, size: 10, weight: .regular,
+                                             color: NSColor(calibratedWhite: 0.6, alpha: 1), maxWidth: labelWidth))
+                }
+            } else if isChild {
+                // 父标题缺失时用父 id 兜底；`session-<uuid>` 形式先去掉前缀再取前 6 位，
+                // 否则只会显示 "session" 这种没有辨识度的片段。
+                let pidBody = parentId.hasPrefix("session-") ? String(parentId.dropFirst(8)) : parentId
+                let parentLabel = parentTitle.isEmpty ? String(pidBody.prefix(6)) : parentTitle
+                // 父本身是子会话（多层委派）时不能叫「主会话」，否则归属指错。
+                let parentIsChild = !((byId[parentId]?["parentId"] as? String) ?? "").isEmpty
+                let attribution = (parentIsChild ? "父会话 " : "主会话 ") + parentLabel + (agentName.isEmpty ? "" : " · " + agentName)
+                rowViews.append(addLabel(attribution, size: 10, weight: .regular,
+                                         color: NSColor(calibratedWhite: 0.6, alpha: 1), maxWidth: labelWidth))
+            }
+            rowViews.append(ml)
+            let row = SessionRowView(views: rowViews)
             row.sessionId = sid
             row.sessionTitle = title
+            if isGroupedChild { row.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 0) }
             row.orientation = .vertical
             row.alignment = .leading
             row.spacing = 2
             row.widthAnchor.constraint(lessThanOrEqualToConstant: W - 20).isActive = true
             stack.addArrangedSubview(row)
-            height += ROW_H
+        }
+
+        let hidden = sessions.count - shownSessions.count
+        if !sessions.isEmpty, expanded || hidden > 0 {
+            let hint = expanded ? "收起（共 \(sessions.count) 个会话）" : "还有 \(hidden) 个会话未显示 · 点击展开"
+            stack.addArrangedSubview(hintButton(hint, #selector(toggleExpanded)))
         }
 
         if sessions.isEmpty {
             stack.addArrangedSubview(addLabel("暂无活动会话", size: 11, weight: .regular, color: NSColor(calibratedWhite: 0.6, alpha: 1)))
-            height += 24
         }
 
         if let r = loadJSON(resultPath), let at = r["at"] as? Double,
@@ -712,13 +898,14 @@ class Controller: NSObject {
             stack.addArrangedSubview(addLabel("审批发送失败", size: 11, weight: .semibold, color: stateColor("error")))
             stack.addArrangedSubview(addLabel(String((r["message"] as? String ?? "发送失败").prefix(140)), size: 9,
                                               weight: .regular, color: stateColor("error"), maxWidth: W - 24, lines: 2))
-            height += 34
         }
         } // end if !collapsed
 
-        // 收起态也要容纳 22px 按钮 + 上下 8px inset
-        let rawH = collapsed ? HEADER_H + 16 : height + 10
-        let newH = max(HEADER_H + 16, min(rawH, (NSScreen.main?.visibleFrame.height ?? 900) - 40))
+        // 用真实布局高度决定窗口尺寸，避免手算 ROW_H 偏大导致底部留白。
+        // 必须先布局 stack 再取 fittingSize；收起态保留一个 header 的高度。
+        host.layoutSubtreeIfNeeded()
+        let measured = collapsed ? HEADER_H + 16 : stack.fittingSize.height + 20
+        let newH = max(HEADER_H + 16, min(measured, (NSScreen.main?.visibleFrame.height ?? 900) - 40))
         if !collapsed { expandedH = newH }
         let topY = win.frame.maxY
         isRepositioning = true
@@ -779,6 +966,40 @@ class Controller: NSObject {
         let sessions = st["sessions"] as? [[String: Any]] ?? []
         let offline = st["offline"] as? Bool ?? false
         let approvals = st["approvals"] as? [[String: Any]] ?? []
+
+        // 运行时长本地计时：running 首次被观测到时开始计时，非 running 清除
+        let alive = Set(sessions.compactMap { $0["id"] as? String })
+        for s in sessions {
+            guard let sid = s["id"] as? String else { continue }
+            if s["running"] as? Bool ?? false {
+                if runStart[sid] == nil { runStart[sid] = Date() }
+            } else {
+                runStart.removeValue(forKey: sid)
+            }
+        }
+        runStart = runStart.filter { alive.contains($0.key) }   // 清理已消失的会话，避免字典无限增长
+
+        // 收起态遇到新审批：自动展开让卡片可见。
+        // 用 key 去重——同一条审批只自动展开一次，用户手动收起后不反复弹开；
+        // 待办清空后重置去重表，迎接下一批审批。
+        if collapsed {
+            let pending = approvals.filter { !($0["answered"] as? Bool ?? false) }
+            if pending.isEmpty {
+                autoExpandedFor.removeAll()
+            } else {
+                let unseen = pending.compactMap { $0["key"] as? String }.filter { !autoExpandedFor.contains($0) }
+                if !unseen.isEmpty {
+                    autoExpandedFor.formUnion(unseen)
+                    collapsed = false
+                    expanded = false
+                    preExpandOrigin = nil
+                    saveConfig()   // 同步 configSig，避免下一拍误判外部改动而二次 rebuild 跳边角
+                    rebuild(force: true, keepPosition: true)
+                    return
+                }
+            }
+        }
+
         let sig = structSig(sessions, offline, approvals)
         if sig != builtSig {
             // 内容驱动重建：只改尺寸不重新定位，避免空闲→活跃/审批出现时跳边角。

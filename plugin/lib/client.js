@@ -92,10 +92,30 @@ window.__ModuleLoader__.load({
             if (running) runningCount.n += 1;
             const proj = projections[id] || {};
             const vals = proj.values || {};
+            // 子会话归属：父会话标题 + 父会话 subagentCatalog 里的 agent name
+            const parentId = text(s.parentId);
+            const parent = parentId ? (byId[parentId] || {}) : null;
+            const parentVals = parentId ? (projections[parentId]?.values || byId[parentId]?.projectionValues || {}) : {};
+            const catalog = Array.isArray(parentVals.subagentCatalog) ? parentVals.subagentCatalog : [];
+            const entry = catalog.find((e) => e && e.id === id);
+            // spawnAt：父会话 subagentCatalog 条目的 createdAt 归一化为毫秒数值。
+            // 实测是毫秒整数；兼容秒级数字与 ISO 字符串。取不到则省略字段，不写 0/null。
+            let spawnAt = null;
+            const rawSpawnAt = entry?.createdAt;
+            if (typeof rawSpawnAt === 'number' && Number.isFinite(rawSpawnAt) && rawSpawnAt > 0) {
+              spawnAt = rawSpawnAt < 1e12 ? rawSpawnAt * 1000 : rawSpawnAt;
+            } else if (typeof rawSpawnAt === 'string' && rawSpawnAt.trim()) {
+              const n = Number(rawSpawnAt);
+              if (Number.isFinite(n) && n > 0) spawnAt = n < 1e12 ? n * 1000 : n;
+              else {
+                const t = Date.parse(rawSpawnAt);
+                if (Number.isFinite(t) && t > 0) spawnAt = t;
+              }
+            }
 
             const session = {
               id,
-              title: text(s.title) || id,
+              title: text(s.title) || text(vals.subagent?.label) || text(s.displayTitle) || id,
               // 模型在 client projection 的 modelSelection.lastUsed.model（asar 已验证）
               model: text(s.model) || text(vals.model) || text(vals.modelSelection?.lastUsed?.model) || '',
               source: 'plugin',
@@ -108,7 +128,12 @@ window.__ModuleLoader__.load({
               updatedAt: Number(s.updatedAt) || 0,
               questions: [],
               error: proj.state === 'error',
+              parentId,
+              origin: text(s.origin),
+              parentTitle: parent ? (text(parent.title) || text(parent.displayTitle) || '') : '',
+              agentName: text(entry?.name),
             };
+            if (spawnAt !== null) session.spawnAt = spawnAt;
 
             const pi = st?.pendingInteraction;
             if (pi) {
