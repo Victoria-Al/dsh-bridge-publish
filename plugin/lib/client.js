@@ -54,8 +54,11 @@ window.__ModuleLoader__.load({
                 reason: e.reason || '',
                 options: Array.isArray(e.options) ? e.options : [],
                 deadlineAt: e.deadlineAt || 0,
+                // CodeBuddy 提问型审批：题干与选项在 questions 里，options 只是允许/拒绝。
+                askKind: e.askKind || '',
+                questions: Array.isArray(e.questions) ? e.questions : [],
               });
-              log('B pending', e.requestId, e.toolName);
+              log('B pending', e.requestId, e.toolName, e.askKind || '', (e.questions || []).length);
             } else if (t === 'permission/resolved' || t === 'permission/synced') {
               if (e.requestId) pendingB.delete(e.requestId);
               if (Array.isArray(e.requestIds)) e.requestIds.forEach((id) => pendingB.delete(id));
@@ -175,13 +178,34 @@ window.__ModuleLoader__.load({
           }
           // 合并 NTR B 类审批（SSE 通道，独立于 sessionStatus）
           for (const v of pendingB.values()) {
+            const isQuestion = v.askKind === 'question' && v.questions.length > 0;
             out.approvals.push({
               key: 'acp:' + v.requestId, ui: 'B', answerVia: 'rpc',
               sessionId: v.sessionId, requestId: v.requestId,
               toolName: v.toolName, reason: v.reason,
               displayReason: v.reason,
+              isQuestion,
               options: v.options.slice(0, 3).map((o) => ({ optionId: o.optionId, name: o.name })),
             });
+            // 提问型审批把结构化题干/选项并入所属会话，复用 overlay 的问题步进渲染。
+            // q_0..q_n 与 dsh-ntr 的 questionAnswersOf 键一致，answer 直接回传。
+            if (isQuestion) {
+              const s = out.sessions.find((x) => x.id === v.sessionId);
+              if (s) {
+                s.questions = s.questions.concat(v.questions.slice(0, 4).map((q, qi) => ({
+                  key: 'acp:' + v.requestId,
+                  id: 'q_' + qi,
+                  question: text(q.question),
+                  header: text(q.header),
+                  multiSelect: !!q.multiSelect,
+                  callId: 'acp:' + v.requestId,
+                  options: (Array.isArray(q.options) ? q.options : []).slice(0, 6).map((o, oi) => ({
+                    label: text(o.label) || text(o.description) || ('选项' + (oi + 1)),
+                    description: text(o.description),
+                  })),
+                })));
+              }
+            }
           }
           // 运行中的优先，同类按最近活动倒序（与 overlay 展示顺序一致）
           out.sessions.sort((a, b) => {
@@ -221,6 +245,29 @@ window.__ModuleLoader__.load({
         lastActionAt = at;
 
         try {
+          // B 类提问型审批（CodeBuddy）：答案走 answers，不是 optionId
+          if (action.type === 'answer' && text(action.key).startsWith('acp:')) {
+            const reqId = text(action.key).slice(4);
+            const answers = {};
+            for (const item of (action.answer && action.answer.answers) || []) {
+              const qid = text(item.id);
+              const sel = (Array.isArray(item.selected) ? item.selected : []).map(text).filter(Boolean);
+              if (!qid || sel.length === 0) continue;
+              answers[qid] = sel.length === 1 ? sel[0] : sel;
+            }
+            if (!reqId || Object.keys(answers).length === 0) {
+              await post('/action-result', { ok: false, message: '缺少答案' });
+              return;
+            }
+            const conn = svc(ctx, 'connection');
+            const r = await conn?.rpc?.call?.('/acp', 'permission/respond', { requestId: reqId, answers });
+            pendingB.delete(reqId);
+            const ok = !!(r && (r.ok !== false));
+            await post('/action-result', { ok, message: ok ? '已提交' : '提交失败' });
+            log('B question answered', reqId, ok);
+            return;
+          }
+
           // B 类（NTR）：走 /acp/permission/respond RPC 代答
           if (action.type === 'acp') {
             const reqId = text(action.requestId);

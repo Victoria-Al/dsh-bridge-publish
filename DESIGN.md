@@ -228,3 +228,34 @@ python3 "$B/bridge.py" --uninstall
 - **两套审批独立**：DSH 原生审批走 `approval/request` waterfall → `sessionStatus.pendingInteraction`（client 的 A/C 类）；NTR 审批走自有 permission ledger → SSE `/api/acp/stream` → `/acp/permission/respond`（B 类）。**互不镜像**。
 - **本次修复**：client.js 加 `EventSource('/api/acp/stream')` 订阅 B 类、collect 合并 B 到 approvals（`ui:'B', answerVia:'rpc', requestId`）、answerAction 加 `type:'acp'` 分支用 `connection.rpc.call('/acp','permission/respond',...)` 代答；overlay 的 B 类按钮写 `type:'acp'` + requestId + optionId。
 - 历史 bridge.py 的 B 类外部 SSE 实现是有效的，插件化时曾误删，现已补回。
+
+
+## 二十三、多会话待办过长 → 三层折叠 + 高度封顶滚动（2026-12-25，样式与交互模拟图已确认）
+
+- **问题**：多个会话同时有待办时，悬浮窗把每个待办会话的审批卡 + 整批问题 + 全部选项全量平铺（2 会话 7 题即 30+ 行）；高度只受 `屏高 − 40` 限制且没有滚动视图，超出部分被裁掉、底部选项点不到；会话标题画在卡片下方，卡片一长看不出归属；只画第一批问题，没有「还有 N 组」提示。
+- **改后设计（用户已确认）**：
+  - 会话级手风琴：有待办的会话压成一行摘要 `▾/▸ 标题 ⚠ N`，同一时刻只展开一个，点另一行即切换，答完自动切下一个待办。
+  - 问题级步进：只显示当前题 `⚠ i/n`，底部分页点 `‹ ● ● ○ ›` 可回看修改，「提交审批」只在末题出现。
+  - 选项级：推荐项置顶加 `★` 与琥珀描边，最多显示 3 个、其余进「更多 ▾」，长标签单行截断 + 悬停 tooltip；宽 ≥380 时短标签两个一行。
+  - 可扫读性：header 加待处理总数角标（收起成药丸时仍显示）；会话标题移到卡片上方。
+  - 高度：窗口封顶 `min(屏高 × 0.5, 520pt)`，超出部分用滚动条查看；列表保持「默认 4 个主会话 → 点提示行展开看全部（≤12）」，展开后靠滚动。
+- **效果**：30+ 行 → 约 12 行，高度约降到 1/3；示例场景（A 会话 1 审批 + 4 题、B 会话 1 审批 + 3 题）header 角标 `⚠ 9`，提交后 `⚠ 4`。
+- **模拟图**（AppKit 离屏渲染 2x，本机无截图权限；用于确认样式与交互，现已按此实现）：
+
+**① 现状 vs 改后（W=300 并排）**——左：现状平铺，560pt 处被硬裁切且无法滚动；右：改后约 12 行。
+
+![现状 vs 改后](mockups/overlay-mockup-1-compare.png)
+
+**② 交互流**——①默认只展开一个 → ②点摘要行手风琴切换 → ③逐题作答（绿点=已答，`‹ ›` 回看）→ ④末题出「提交审批」，提交后自动切下一个待办、角标 9→4。
+
+![交互流](mockups/overlay-mockup-2-flow.png)
+
+**③ 边界情况**——⑤提交后自动切换 ⑥全部展开封顶 + 滚动 ⑦收起态药丸仍显示角标 ⑧380 宽选项横排 + 长标签 tooltip ⑨多批问题提示（⑨ 不实现，见下）。
+
+![边界情况](mockups/overlay-mockup-3-edge.png)
+
+- **⑨ 不实现**：插件每个会话只有一个 `pendingInteraction`，`questions` 的 `callId` 全部相同，分组恒为 1 组，「还有 N 组问题待答」永远不会触发。
+- **配套改动**：
+  - `plugin/lib/client.js`：B 类提问型审批（`askKind:'question'`）把结构化题干/选项并入所属会话的 `questions`（`q_0..q_n`，`callId:'acp:<requestId>'`），复用 overlay 的问题步进渲染；`answer` 动作按 `answers` 走 `/acp/permission/respond` 代答，而非 `optionId`。
+  - `src/bridge.py`：插件心跳新鲜度 5s → 15s，新增 `plugin_state_grace()` 宽限保护（心跳刚断时保留插件写好的非空状态，不被空采集覆盖）；外部采集的 `offline` 恒为 `false`（仅表示采集通道断连，不表示无会话）。
+- **状态**：改动计划见 `悬浮窗折叠与滚动-计划.md`（2026-12-25 已确认）；`src/overlay.swift` 已按上述设计实现，尚未部署/重启线上 overlay。重新出图：`swiftc -O -parse-as-library mockups/render-mockups.swift -o mockups/render-mockups && ./mockups/render-mockups mockups`。

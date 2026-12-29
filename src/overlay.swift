@@ -15,6 +15,14 @@ let HEADER_H: CGFloat = 24
 let ROW_H: CGFloat = 50
 let WIDTH_PRESETS: [CGFloat] = [300, 380, 480]
 let EDGE_COLLAPSE_PT: CGFloat = 24
+let MAX_WINDOW_H: CGFloat = 520          // 窗口高度硬上限（另受屏高 × 0.5 约束）
+let SUMMARY_H: CGFloat = 28              // 待办会话摘要行高
+let PAGER_H: CGFloat = 26                // 问题分页行高
+let VISIBLE_OPTIONS = 3                  // 每题默认最多显示的选项数
+let scrollerW: CGFloat = 0                 // macOS overlay 滚动条浮在内容上，不预留宽度
+let HINT_H: CGFloat = 26                   // 底部提示行高度（含上方间隔）
+let TITLE_H: CGFloat = 18                  // 一行会话标题高度（12pt 标题 + 行距），默认态底部多露出的长度
+let amber = NSColor(calibratedRed: 0.95, green: 0.76, blue: 0.42, alpha: 1)
 
 func loadJSON(_ path: String) -> [String: Any]? {
     guard let d = try? Data(contentsOf: URL(fileURLWithPath: path)),
@@ -51,6 +59,7 @@ class OptionButton: NSButton {
     var label = ""
     var multi = false
     var immediate = false
+    var advance = false             // 多题单选：点完自动跳下一题
     var selected = false
     var pendingKey = ""
 }
@@ -63,6 +72,44 @@ class SubmitButton: NSButton {
 class SessionRowView: NSStackView {
     var sessionId = ""
     var sessionTitle = ""
+    override var mouseDownCanMoveWindow: Bool { return true }
+}
+/// 待办会话的摘要行：点一下切换手风琴（不跳转）。
+class SummaryRowView: SessionRowView {}
+/// 审批/问题卡片顶部的会话标题：点击跳转到该会话查看完整问题。
+/// 用 NSButton 而非 SessionRowView，避免被默认可视区的会话行计数误算。
+class JumpTitleButton: NSButton {
+    var sessionId = ""
+    var sessionTitle = ""
+}
+class PagerButton: NSButton {
+    var sessionId = ""
+    var callId = ""
+    var step = 0            // -1 上一题 / +1 下一题 / 0 直接跳到 gotoIndex
+    var gotoIndex = -1      // 注意：不能叫 target，NSControl 已有 target: AnyObject?
+}
+class DotButton: PagerButton {
+    enum Dot { case answered, current, unanswered }
+    var dot: Dot = .unanswered
+    override func draw(_ dirtyRect: NSRect) {
+        let d: CGFloat = 7
+        let r = NSRect(x: (bounds.width - d) / 2, y: (bounds.height - d) / 2, width: d, height: d)
+        let p = NSBezierPath(ovalIn: r)
+        switch dot {
+        case .answered: NSColor(calibratedRed: 0.47, green: 0.84, blue: 0.63, alpha: 1).setFill(); p.fill()
+        case .current: amber.setFill(); p.fill()
+        case .unanswered: NSColor(white: 1, alpha: 0.3).setStroke(); p.lineWidth = 1; p.stroke()
+        }
+    }
+}
+class MoreButton: NSButton {
+    var sessionId = ""
+    var callId = ""
+    var questionId = ""
+}
+/// 滚动视图的文档容器：翻转坐标系，内容从顶部开始排。
+class FlippedView: NSView {
+    override var isFlipped: Bool { return true }
     override var mouseDownCanMoveWindow: Bool { return true }
 }
 class ApprovalButton: NSButton {
@@ -86,6 +133,13 @@ class DragLabel: NSTextField {
 class KeyWindow: NSWindow {
     override var canBecomeKey: Bool { return true }
 }
+
+/// 会话待办数量与签名（签名用于判断「手动收起后是否出现新一批待办」）。
+struct PendingInfo { var count = 0; var signature = "" }
+/// 会话标题与子会话归属信息。
+struct TitleInfo { var title = ""; var isChild = false; var isGroupedChild = false; var indent: CGFloat = 0 }
+/// 排序后的选项展示信息。
+struct Opt { var label = ""; var desc = ""; var recommended = false; var display = "" }
 
 class Controller: NSObject {
     let app = NSApplication.shared
@@ -118,13 +172,30 @@ class Controller: NSObject {
     var autoExpandedFor = Set<String>()
     var expanded = false                 // 列表展开态：临时态，不写入配置
     var preExpandOrigin: NSPoint?        // 列表展开前的窗口原点，收起时恢复
+    // —— 折叠 / 步进临时态（都不写入配置）——
+    var expandedSid: String?             // 当前展开的待办会话；nil = 自动选第一个没被手动收起的待办
+    var userCollapsed: [String: String] = [:]   // sid -> 手动收起时的待办签名（签名不变就不再自动展开）
+    var qIndex: [String: Int] = [:]      // "sid|callId" -> 当前题序号
+    var moreShown = Set<String>()        // "sid|callId|qid" -> 已点开「更多」
+    var showAllPending = false           // 「全部展开」开关
+    var scrollAlign: String?             // 下次 rebuild 后滚动对齐：nil=保持原偏移；""=顶部；sid=该摘要行贴顶
+    var scrollY: CGFloat = 0             // 重建前的滚动偏移，重建后恢复
+    var summaryRows: [String: SummaryRowView] = [:]
+    var CW: CGFloat { return W - scrollerW }   // 列表内容区宽度：恒预留滚动条宽，避免滚动条出现/消失时文字重排
+    var headerStack: DragStack!
+    var scroll: NSScrollView!
+    var docView: FlippedView!
+    var hintBar: DragStack!                 // 底部固定提示行（不随列表滚动）
+    var hintBarHeightConstraint: NSLayoutConstraint!
+    var hintButtonRef: NSButton?            // 提示行里的「还有 N 个会话未显示」按钮
+    var hintTotalCount = 0                  // 会话总数，用于按滚动位置计算未显示数量
 
     func key(_ sid: String, _ callId: String, _ qid: String) -> String { "\(sid)|\(callId)|\(qid)" }
 
     func build() {
         app.setActivationPolicy(.accessory)
         loadConfig()
-        win = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: HEADER_H),
+        win = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: HEADER_H + 16),
                         styleMask: .borderless, backing: .buffered, defer: false)
         win.level = .floating
         win.isOpaque = false
@@ -133,15 +204,9 @@ class Controller: NSObject {
         win.isMovableByWindowBackground = true
         win.delegate = self
 
-        host = DragView(frame: NSRect(x: 0, y: 0, width: W, height: HEADER_H))
+        host = DragView(frame: NSRect(x: 0, y: 0, width: W, height: HEADER_H + 16))
         host.controller = self
-        stack = DragStack()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        // 透明主题的背景模糊层：垫在 stack 底下，由 applyStyle 按主题显隐
+        // 透明主题的背景模糊层：垫在所有内容底下，由 applyStyle 按主题显隐
         let blur = NSVisualEffectView(frame: host.bounds)
         blur.material = .hudWindow
         blur.blendingMode = .behindWindow
@@ -150,14 +215,74 @@ class Controller: NSObject {
         blur.isHidden = true
         host.addSubview(blur)
         blurView = blur
-        host.addSubview(stack)
+
+        // header 固定在顶部（不随列表滚动）；会话列表装进滚动视图。
+        headerStack = DragStack()
+        headerStack.orientation = .horizontal
+        headerStack.spacing = 6
+        headerStack.distribution = .fill
+        headerStack.alignment = .centerY
+        headerStack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(headerStack)
+
+        scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.verticalScrollElasticity = .none
+        scroll.horizontalScrollElasticity = .none
+        host.addSubview(scroll)
+
+        docView = FlippedView(frame: NSRect(x: 0, y: 0, width: CW, height: 0))
+        scroll.documentView = docView
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(onScroll),
+                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+
+        // 提示行固定在窗口底部，与列表之间留出间隔；只有列表超出可视区时才显示。
+        hintBar = DragStack()
+        hintBar.orientation = .horizontal
+        hintBar.spacing = 6
+        hintBar.alignment = .centerY
+        hintBar.distribution = .fill
+        hintBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        hintBar.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(hintBar)
+
+        stack = DragStack()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(stack)
+
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: host.topAnchor),
-            stack.widthAnchor.constraint(equalToConstant: W),
+            headerStack.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            headerStack.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            headerStack.topAnchor.constraint(equalTo: host.topAnchor, constant: 8),
+            headerStack.heightAnchor.constraint(equalToConstant: HEADER_H),
+            scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: headerStack.bottomAnchor),
+            scroll.bottomAnchor.constraint(equalTo: hintBar.topAnchor),
+            hintBar.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            hintBar.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            hintBar.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+
+            stack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: docView.topAnchor),
+            stack.widthAnchor.constraint(equalToConstant: CW),
         ])
         stackWidthConstraint = stack.constraints.first { $0.firstAttribute == .width }
+        hintBarHeightConstraint = hintBar.heightAnchor.constraint(equalToConstant: HINT_H)
+        hintBarHeightConstraint.isActive = true
         win.contentView = host
         applyStyle()
 
@@ -237,7 +362,7 @@ class Controller: NSObject {
 
     func applyStyle() {
         guard let h = host else { return }
-        stackWidthConstraint?.constant = W
+        stackWidthConstraint?.constant = CW
         h.wantsLayer = true
         let baseColor = NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.13, alpha: 0.93)
         blurView?.isHidden = (style != "transparent")
@@ -272,6 +397,7 @@ class Controller: NSObject {
         collapsed = !collapsed
         expanded = false
         preExpandOrigin = nil
+        scrollAlign = ""
         saveConfig()
         rebuild(force: true, keepPosition: true)
     }
@@ -281,6 +407,7 @@ class Controller: NSObject {
         if !expanded { preExpandOrigin = win.frame.origin }
         let topY = win.frame.maxY
         expanded.toggle()
+        scrollAlign = ""
         rebuild(force: true, keepPosition: true)
         isRepositioning = true
         if expanded {
@@ -354,9 +481,46 @@ class Controller: NSObject {
         b.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         b.contentTintColor = NSColor(calibratedWhite: 0.6, alpha: 1)
         b.alignment = .left
-        b.widthAnchor.constraint(lessThanOrEqualToConstant: W - 24).isActive = true
+        b.widthAnchor.constraint(lessThanOrEqualToConstant: CW - 24).isActive = true
         return b
     }
+
+    /// 底部固定提示行：左为「还有 N 个会话未显示 · 点击展开」，有待办时右侧附「全部展开 / 收起待办」开关。
+    func buildHintBar(_ hint: String, totalPending: Int) {
+        clearHintBar()
+        let hb = hintButton(hint, #selector(toggleExpanded))
+        hintButtonRef = hb
+        hintBar.addArrangedSubview(hb)
+        hintBar.addArrangedSubview(spacerView())
+        if totalPending > 0 {
+            let all = NSButton(title: showAllPending ? "收起待办" : "全部展开",
+                               target: self, action: #selector(toggleShowAllPending))
+            all.isBordered = false
+            all.font = NSFont.systemFont(ofSize: 11)
+            all.contentTintColor = NSColor(calibratedWhite: 0.6, alpha: 1)
+            all.setContentHuggingPriority(.required, for: .horizontal)
+            all.setContentCompressionResistancePriority(.required, for: .horizontal)
+            hintBar.addArrangedSubview(all)
+        }
+    }
+
+    /// 按当前滚动位置更新「还有 N 个会话未显示」：统计尚未滚入可视区的会话行数。
+    func updateHintCount() {
+        guard !expanded, !collapsed, hintTotalCount > 0, let hb = hintButtonRef else { return }
+        let visTop = scroll.contentView.bounds.origin.y
+        let visBottom = visTop + scroll.contentView.bounds.height
+        var below = 0
+        for v in stack.arrangedSubviews where v is SessionRowView {
+            let f = docView.convert(v.frame, from: stack)
+            // 没有完整滚入可视区的会话都算「未显示」，与加滚动条前「还有 8 个」口径一致。
+            if f.maxY > visBottom + 1 { below += 1 }
+        }
+        let hidden = min(below, max(0, hintTotalCount - 1))
+        hb.title = hidden > 0 ? "还有 \(hidden) 个会话未显示 · 点击展开"
+                              : "已显示全部 \(hintTotalCount) 个会话"
+    }
+
+    @objc func onScroll(_ n: Notification) { updateHintCount() }
 
     func signalRefresh() {
         try? Data().write(to: URL(fileURLWithPath: refreshFlag))
@@ -374,8 +538,19 @@ class Controller: NSObject {
         if sender.immediate && !sender.multi {
             send(sender.sessionId, sender.callId, [(sender.questionId, [sender.label])], sender.pendingKey)
             signalRefresh()
+        } else if !sender.multi && sender.advance {
+            // 多题单选：先重建显示选中态，0.2s 后自动跳到下一题（期间状态或题号变了就不跳）。
+            let ik = "\(sender.sessionId)|\(sender.callId)"
+            let at = qIndex[ik] ?? 0
+            rebuild(force: true, keepPosition: true)
+            let snap = builtSig
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self = self, self.builtSig == snap, self.qIndex[ik] == at else { return }
+                self.qIndex[ik] = at + 1
+                self.rebuild(force: true, keepPosition: true)
+            }
         } else {
-            builtSig = ""
+            rebuild(force: true, keepPosition: true)
         }
     }
 
@@ -426,6 +601,46 @@ class Controller: NSObject {
     func clear() {
         for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
         metaLabels.removeAll()
+        summaryRows.removeAll()
+    }
+
+    func clearHeader() {
+        for v in headerStack.arrangedSubviews { headerStack.removeArrangedSubview(v); v.removeFromSuperview() }
+    }
+
+    func clearHintBar() {
+        for v in hintBar.arrangedSubviews { hintBar.removeArrangedSubview(v); v.removeFromSuperview() }
+        hintButtonRef = nil
+    }
+
+    /// 横向弹性占位，把 header / 提示行右侧按钮推到最右。
+    func spacerView() -> NSView {
+        let v = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        v.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        return v
+    }
+
+    /// 琥珀色待办角标药丸。
+    func badgeView(_ text: String) -> NSView {
+        let v = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.wantsLayer = true
+        v.layer?.backgroundColor = amber.withAlphaComponent(0.16).cgColor
+        v.layer?.cornerRadius = 6
+        let l = addLabel(text, size: 11, weight: .semibold, color: amber)
+        l.translatesAutoresizingMaskIntoConstraints = false
+        l.setContentHuggingPriority(.required, for: .horizontal)
+        l.setContentCompressionResistancePriority(.required, for: .horizontal)
+        v.addSubview(l)
+        NSLayoutConstraint.activate([
+            l.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6),
+            l.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -6),
+            l.topAnchor.constraint(equalTo: v.topAnchor, constant: 1),
+            l.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -1),
+        ])
+        return v
     }
 
     func addLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor, maxWidth: CGFloat? = nil, lines: Int = 1) -> NSTextField {
@@ -448,17 +663,371 @@ class Controller: NSObject {
         return l
     }
 
-    func styleOption(_ b: OptionButton) {
+    /// 统计所有会话的待办数（未处理审批中 ui != "C" 的 + 问题数；
+    /// 若只剩 ui:"C" 的未处理审批，则按其数量兜底，避免卡片被藏起来）。
+    /// 签名由未处理审批 key 与问题 key 排序拼接而成。
+    func buildPending(_ sessions: [[String: Any]], _ approvals: [[String: Any]]) -> [String: PendingInfo] {
+        var bySid: [String: [String: Any]] = [:]
+        for s in sessions { if let id = s["id"] as? String { bySid[id] = s } }
+        var info: [String: PendingInfo] = [:]
+        for (sid, s) in bySid {
+            let qs = s["questions"] as? [[String: Any]] ?? []
+            let unanswered = approvals.filter {
+                ($0["sessionId"] as? String ?? "") == sid && !($0["answered"] as? Bool ?? false)
+            }
+            let nonC = unanswered.filter { ($0["ui"] as? String ?? "A") != "C" }.count
+            var count = nonC + qs.count
+            if count == 0 { count = unanswered.count }
+            var keys = unanswered.compactMap { $0["key"] as? String }.map { "a:" + $0 }
+            keys += qs.compactMap { $0["key"] as? String }.map { "q:" + $0 }
+            info[sid] = PendingInfo(count: count, signature: keys.sorted().joined(separator: ","))
+        }
+        return info
+    }
+
+    /// 只在展示列表里挑当前展开的待办会话；被手动收起且签名未变的不再自动展开。
+    func resolveExpandedSid(_ shown: [[String: Any]], _ pending: [String: PendingInfo]) -> String? {
+        func eligible(_ sid: String) -> Bool {
+            guard let p = pending[sid], p.count > 0 else { return false }
+            return userCollapsed[sid] != p.signature
+        }
+        if let cur = expandedSid, shown.contains(where: { ($0["id"] as? String ?? "") == cur }), eligible(cur) {
+            return cur
+        }
+        for s in shown {
+            let sid = s["id"] as? String ?? ""
+            if eligible(sid) { return sid }
+        }
+        return nil
+    }
+
+    /// 会话标题与子会话归属信息（与普通会话行共用一套判定）。
+    func sessionTitleInfo(_ s: [String: Any], byId: [String: [String: Any]]) -> TitleInfo {
+        let rawTitle = s["title"] as? String ?? "untitled"
+        let sidFull = s["id"] as? String ?? ""
+        let sidPrefix = String(sidFull.prefix(6))
+        let parentId = s["parentId"] as? String ?? ""
+        let isChild = !parentId.isEmpty
+        // 只有「直接挂在主会话下」的子会话才缩进并只显示 agentName；
+        // 父不在列表、或父本身是子会话（多层）时按独立行处理，保留完整归属行。
+        let isGroupedChild = isChild && !isPrimarySession(s, byId: byId)
+        let indent: CGFloat = isGroupedChild ? 12 : 0
+        // 插件端在会话没有标题时会把 id 当标题回填（client.js: text(s.title) || id），
+        // 所以「标题 == id」和「标题是完整 UUID」都按未命名处理。
+        let isIdFallback = !sidFull.isEmpty && rawTitle == sidFull
+        let isUUID = rawTitle.range(of: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", options: .regularExpression) != nil
+        let title = (rawTitle.isEmpty || isUUID || isIdFallback) ? (sidPrefix.isEmpty ? "未命名会话" : "未命名会话 · \(sidPrefix)") : rawTitle
+        return TitleInfo(title: title, isChild: isChild, isGroupedChild: isGroupedChild, indent: indent)
+    }
+
+    /// 待办会话摘要行：点一下切换手风琴（不跳转）。
+    func makeSummaryRow(_ s: [String: Any], byId: [String: [String: Any]], open: Bool, count: Int) -> SummaryRowView {
+        let ti = sessionTitleInfo(s, byId: byId)
+        let row = SummaryRowView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 6
+        row.edgeInsets = NSEdgeInsets(top: 0, left: 8 + ti.indent, bottom: 0, right: 8)
+        row.wantsLayer = true
+        row.layer?.backgroundColor = NSColor(white: 1, alpha: 0.06).cgColor
+        row.layer?.cornerRadius = 6
+        row.heightAnchor.constraint(equalToConstant: SUMMARY_H).isActive = true
+        row.widthAnchor.constraint(equalToConstant: CW - 20).isActive = true
+        let t = addLabel((open ? "▾ " : "▸ ") + (ti.isChild ? "↳ " : "") + ti.title,
+                         size: 11, weight: .medium, color: NSColor(calibratedWhite: 0.95, alpha: 1))
+        t.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        t.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(t)
+        row.addArrangedSubview(spacerView())
+        row.addArrangedSubview(badgeView("⚠ \(count)"))
+        row.sessionId = s["id"] as? String ?? ""
+        row.sessionTitle = ti.title
+        return row
+    }
+
+    func makeJumpTitleButton(_ s: [String: Any], byId: [String: [String: Any]]) -> JumpTitleButton {
+        let ti = sessionTitleInfo(s, byId: byId)
+        let b = JumpTitleButton(title: "↗ " + ti.title, target: self, action: #selector(jumpTitleClicked(_:)))
+        b.sessionId = s["id"] as? String ?? ""
+        b.sessionTitle = ti.title
+        b.isBordered = false
+        b.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        b.contentTintColor = NSColor(calibratedRed: 0.62, green: 0.82, blue: 1, alpha: 1)
+        b.alignment = .left
+        b.lineBreakMode = .byTruncatingTail
+        b.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        b.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        b.widthAnchor.constraint(equalToConstant: CW - 24).isActive = true
+        return b
+    }
+
+    @objc func jumpTitleClicked(_ sender: JumpTitleButton) {
+        guard !sender.sessionId.isEmpty else { return }
+        jump(to: sender.sessionId, title: sender.sessionTitle)
+    }
+
+    @objc func pagerClicked(_ sender: PagerButton) {
+        let ik = "\(sender.sessionId)|\(sender.callId)"
+        let cur = qIndex[ik] ?? 0
+        qIndex[ik] = sender.step != 0 ? max(0, cur + sender.step) : max(0, sender.gotoIndex)
+        rebuild(force: true, keepPosition: true)
+    }
+
+    @objc func moreClicked(_ sender: MoreButton) {
+        moreShown.insert(key(sender.sessionId, sender.callId, sender.questionId))
+        rebuild(force: true, keepPosition: true)
+    }
+
+    @objc func toggleShowAllPending() {
+        showAllPending.toggle()
+        scrollAlign = ""
+        rebuild(force: true, keepPosition: true)
+    }
+
+    func toggleSummary(_ sid: String) {
+        guard let st = loadJSON(statePath) else { return }
+        let sessions = st["sessions"] as? [[String: Any]] ?? []
+        let approvals = st["approvals"] as? [[String: Any]] ?? []
+        let pending = buildPending(sessions, approvals)
+        let accSid = resolveExpandedSid(displaySessions(sessions), pending)
+        if accSid == sid && !showAllPending {
+            userCollapsed[sid] = pending[sid]?.signature ?? ""
+            expandedSid = nil
+        } else {
+            userCollapsed.removeValue(forKey: sid)
+            expandedSid = sid
+            showAllPending = false
+        }
+        scrollAlign = sid
+        rebuild(force: true, keepPosition: true)
+    }
+
+    /// 选项排序：已选 → 推荐 → 其余，组内保持原顺序；去掉「（推荐）」后缀用于显示。
+    func orderedOptions(_ opts: [[String: Any]], sel: Set<String>) -> [Opt] {
+        var chosen: [Opt] = [], rec: [Opt] = [], rest: [Opt] = []
+        for o in opts {
+            let label = o["label"] as? String ?? ""
+            var display = label
+            var recommended = false
+            for tag in ["（推荐）", "(推荐)"] {
+                if display.contains(tag) {
+                    display = display.replacingOccurrences(of: tag, with: "")
+                    recommended = true
+                }
+            }
+            let item = Opt(label: label, desc: o["description"] as? String ?? "",
+                           recommended: recommended, display: display)
+            if sel.contains(label) { chosen.append(item) }
+            else if recommended { rec.append(item) }
+            else { rest.append(item) }
+        }
+        return chosen + rec + rest
+    }
+
+    func makeOptionButton(_ o: Opt, sel: Set<String>, sid: String, batchId: String, qid: String,
+                          multi: Bool, immediate: Bool, advance: Bool, pendingKey: String) -> OptionButton {
+        let selected = sel.contains(o.label)
+        let b = OptionButton(title: (selected ? "✓ " : (o.recommended ? "★ " : "")) + o.display,
+                             target: self, action: #selector(optionClicked(_:)))
         b.isBordered = false
         b.wantsLayer = true
-        b.layer?.backgroundColor = (b.selected ? NSColor(calibratedRed: 0.16, green: 0.46, blue: 0.33, alpha: 1)
-                                                : NSColor(calibratedRed: 0.18, green: 0.23, blue: 0.31, alpha: 1)).cgColor
+        b.layer?.backgroundColor = (selected
+            ? NSColor(calibratedRed: 0.16, green: 0.46, blue: 0.33, alpha: 1)
+            : NSColor(calibratedRed: 0.18, green: 0.23, blue: 0.31, alpha: 1)).cgColor
         b.layer?.cornerRadius = 6
+        if o.recommended && !selected {
+            b.layer?.borderWidth = 1
+            b.layer?.borderColor = amber.cgColor
+        }
         b.contentTintColor = NSColor(calibratedWhite: 0.96, alpha: 1)
         b.font = NSFont.systemFont(ofSize: 11)
         b.alignment = .left
-        b.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        b.widthAnchor.constraint(lessThanOrEqualToConstant: W - 24).isActive = true
+        b.lineBreakMode = .byTruncatingTail
+        b.toolTip = o.desc.isEmpty ? o.label : o.label + "\n" + o.desc
+        b.sessionId = sid
+        b.callId = batchId
+        b.questionId = qid
+        b.label = o.label                 // 发送与 selections 都用原始 label（含「（推荐）」）
+        b.multi = multi
+        b.immediate = immediate
+        b.advance = advance
+        b.selected = selected
+        b.pendingKey = pendingKey
+        return b
+    }
+
+    /// 按文本宽度贪心分行，返回每行按钮；行内由调用方用横向 NSStackView 装（间距 6）。
+    func flowRows(_ buttons: [OptionButton]) -> [[NSView]] {
+        let avail = CW - 20
+        let font = NSFont.systemFont(ofSize: 11)
+        var rows: [[NSView]] = []
+        var row: [NSView] = []
+        var used: CGFloat = 0
+        for b in buttons {
+            let tw = (b.title as NSString).size(withAttributes: [.font: font]).width
+            let bw = min(avail, ceil(tw) + 18)
+            b.widthAnchor.constraint(equalToConstant: bw).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            if !row.isEmpty && used + 6 + bw > avail {
+                rows.append(row)
+                row = []
+                used = 0
+            }
+            if !row.isEmpty { used += 6 }
+            row.append(b)
+            used += bw
+        }
+        if !row.isEmpty { rows.append(row) }
+        return rows
+    }
+
+    func makePager(sid: String, batchId: String, items: [[String: Any]], idx: Int, ready: Bool) -> NSStackView {
+        let pager = NSStackView()
+        pager.orientation = .horizontal
+        pager.spacing = 6
+        pager.alignment = .centerY
+        pager.distribution = .fill
+        pager.heightAnchor.constraint(equalToConstant: PAGER_H).isActive = true
+        pager.widthAnchor.constraint(equalToConstant: CW - 20).isActive = true
+
+        func arrow(_ title: String, _ step: Int, enabled: Bool) -> PagerButton {
+            let b = PagerButton(title: title, target: self, action: #selector(pagerClicked(_:)))
+            b.sessionId = sid
+            b.callId = batchId
+            b.step = step
+            b.isBordered = false
+            b.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+            b.contentTintColor = NSColor(calibratedWhite: 0.85, alpha: 1)
+            b.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            b.isEnabled = enabled
+            return b
+        }
+        pager.addArrangedSubview(arrow("‹", -1, enabled: idx > 0))
+        for (i, q) in items.enumerated() {
+            let d = DotButton(title: "", target: self, action: #selector(pagerClicked(_:)))
+            d.sessionId = sid
+            d.callId = batchId
+            d.step = 0
+            d.gotoIndex = i
+            let qid = q["id"] as? String ?? ""
+            let answered = !(selections[key(sid, batchId, qid)] ?? []).isEmpty
+            d.dot = i == idx ? .current : (answered ? .answered : .unanswered)
+            d.isBordered = false
+            d.widthAnchor.constraint(equalToConstant: 12).isActive = true
+            d.heightAnchor.constraint(equalToConstant: 12).isActive = true
+            pager.addArrangedSubview(d)
+        }
+        pager.addArrangedSubview(arrow("›", 1, enabled: idx < items.count - 1))
+        pager.addArrangedSubview(spacerView())
+        if idx == items.count - 1 {
+            pager.addArrangedSubview(makeSubmitButton(sid: sid, batchId: batchId, items: items, ready: ready))
+        }
+        return pager
+    }
+
+    func makeSubmitButton(sid: String, batchId: String, items: [[String: Any]], ready: Bool) -> SubmitButton {
+        let sb = SubmitButton(title: "提交审批", target: self, action: #selector(submitClicked(_:)))
+        sb.sessionId = sid
+        sb.callId = batchId
+        sb.pendingKey = items.first?["key"] as? String ?? ""
+        sb.questionIds = items.map { $0["id"] as? String ?? "" }
+        sb.isBordered = false
+        sb.wantsLayer = true
+        sb.layer?.backgroundColor = (ready ? NSColor(calibratedRed: 0.20, green: 0.55, blue: 0.38, alpha: 1)
+                                          : NSColor(calibratedRed: 0.25, green: 0.27, blue: 0.30, alpha: 1)).cgColor
+        sb.layer?.cornerRadius = 6
+        sb.contentTintColor = NSColor(calibratedWhite: ready ? 0.98 : 0.6, alpha: 1)
+        sb.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        sb.isEnabled = ready
+        sb.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        sb.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        return sb
+    }
+
+    /// 只渲染当前批次的当前一题：题干 + 排序/精简后的选项 + 更多 + 分页/提交。
+    func renderQuestions(_ s: [String: Any], into stack: NSStackView,
+                         showTitle: Bool = false, byId: [String: [String: Any]] = [:]) {
+        let sid = s["id"] as? String ?? ""
+        let qs = s["questions"] as? [[String: Any]] ?? []
+        guard !qs.isEmpty else { return }
+        if showTitle && !sid.isEmpty {
+            stack.addArrangedSubview(makeJumpTitleButton(s, byId: byId))
+        }
+        // group by callId, render the first pending batch fully（插件当前恒为 1 组，保留作防御）
+        var order: [String] = []
+        var groups: [String: [[String: Any]]] = [:]
+        for q in qs {
+            let cid = q["callId"] as? String ?? ""
+            if groups[cid] == nil { groups[cid] = []; order.append(cid) }
+            groups[cid]!.append(q)
+        }
+        guard let batchId = order.first, let items = groups[batchId], !items.isEmpty else { return }
+        let n = items.count
+        let ik = "\(sid)|\(batchId)"
+        let idx = max(0, min(qIndex[ik] ?? 0, n - 1))
+        qIndex[ik] = idx
+        let q = items[idx]
+        let qid = q["id"] as? String ?? ""
+        let k = key(sid, batchId, qid)
+        let sel = selections[k] ?? []
+        let multi = q["multiSelect"] as? Bool ?? false
+        let immediate = !multi && n == 1
+        let raw = (q["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = n > 1 ? "\(idx + 1)/\(n) " : ""
+        let head = addLabel("⚠ " + prefix + (raw.isEmpty ? "需要确认" : raw), size: 11, weight: .medium,
+                            color: amber, maxWidth: CW - 24, lines: 2)
+        stack.addArrangedSubview(head)
+
+        let ordered = orderedOptions(q["options"] as? [[String: Any]] ?? [], sel: sel)
+        let visible = moreShown.contains(k) ? ordered : Array(ordered.prefix(VISIBLE_OPTIONS))
+        let hidden = ordered.count - visible.count
+        let advance = !multi && n > 1 && idx < n - 1
+        let buttons = visible.map { o in
+            makeOptionButton(o, sel: sel, sid: sid, batchId: batchId, qid: qid,
+                             multi: multi, immediate: immediate, advance: advance,
+                             pendingKey: q["key"] as? String ?? "")
+        }
+        for row in flowRows(buttons) {
+            let btnRow = NSStackView(views: row)
+            btnRow.orientation = .horizontal
+            btnRow.spacing = 6
+            btnRow.alignment = .centerY
+            btnRow.distribution = .fill
+            stack.addArrangedSubview(btnRow)
+        }
+        if hidden > 0 {
+            let more = MoreButton(title: "更多 ▾（还有 \(hidden) 个）", target: self, action: #selector(moreClicked(_:)))
+            more.sessionId = sid
+            more.callId = batchId
+            more.questionId = qid
+            more.isBordered = false
+            more.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+            more.contentTintColor = NSColor(calibratedWhite: 0.6, alpha: 1)
+            more.alignment = .left
+            stack.addArrangedSubview(more)
+        }
+        let ready = items.allSatisfy { !((selections[key(sid, batchId, $0["id"] as? String ?? "")] ?? []).isEmpty) }
+        if n > 1 {
+            stack.addArrangedSubview(makePager(sid: sid, batchId: batchId, items: items, idx: idx, ready: ready))
+        } else if multi {
+            stack.addArrangedSubview(makeSubmitButton(sid: sid, batchId: batchId, items: items, ready: ready))
+        }
+    }
+
+    /// 恢复滚动偏移或在手风琴切换时把目标摘要行对齐到顶部（docView 已翻转，bounds.origin.y 即距顶偏移）。
+    func applyScroll(docH: CGFloat) {
+        let maxY = max(0, docH - scroll.contentView.bounds.height)
+        var y = max(0, min(scrollY, maxY))
+        if let a = scrollAlign {
+            y = 0
+            if !a.isEmpty, let row = summaryRows[a], let sup = row.superview {
+                let f = docView.convert(row.frame, from: sup)
+                y = max(0, min(f.minY - 8, maxY))
+            }
+        }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 
     func metaText(_ s: [String: Any]) -> String {
@@ -576,6 +1145,12 @@ class Controller: NSObject {
         if let r = loadJSON(resultPath), let at = r["at"] as? Double, Date().timeIntervalSince1970 - at / 1000 < 8 {
             p.append("res:\(r["ok"] ?? false)|\(r["message"] ?? "")")
         }
+        let shownForSig = displaySessions(sessions)
+        let pendingForSig = buildPending(sessions, approvals)
+        p.append("acc:\(resolveExpandedSid(shownForSig, pendingForSig) ?? "-")|all:\(showAllPending)")
+        p.append("uc:" + userCollapsed.keys.sorted().map { "\($0)=\(userCollapsed[$0] ?? "")" }.joined(separator: ","))
+        p.append("qi:" + qIndex.keys.sorted().map { "\($0)=\(qIndex[$0] ?? 0)" }.joined(separator: ","))
+        p.append("more:" + moreShown.sorted().joined(separator: ","))
         return p.joined(separator: "##")
     }
 
@@ -598,6 +1173,7 @@ class Controller: NSObject {
                 var v = self.host.hitTest(pt)
                 self.pendingRow = nil
                 while let cur = v {
+                    if cur is NSScroller { return event }
                     if cur is NSButton { return event }
                     if let row = cur as? SessionRowView { self.pendingRow = row }
                     v = cur.superview
@@ -624,7 +1200,11 @@ class Controller: NSObject {
             }
             if self.dragging && event.type == .leftMouseUp {
                 if let row = self.pendingRow, !row.sessionId.isEmpty {
-                    self.jump(to: row.sessionId, title: row.sessionTitle)
+                    if let summary = row as? SummaryRowView {
+                        self.toggleSummary(summary.sessionId)
+                    } else {
+                        self.jump(to: row.sessionId, title: row.sessionTitle)
+                    }
                 } else if event.clickCount >= 2 && !self.didDrag {
                     // 双击窗口空白处展开/收起，与 ▾/▸ 按钮同一套逻辑（keepPosition 不跳边角）
                     self.toggleCollapse()
@@ -675,23 +1255,34 @@ class Controller: NSObject {
         return max(1, min(cap, Int(ceil(rect.height / lh))))
     }
 
-    func renderApprovalCards(_ list: [[String: Any]], into stack: NSStackView) -> CGFloat {
+    func renderApprovalCards(_ list: [[String: Any]], into stack: NSStackView,
+                             byId: [String: [String: Any]] = [:], showTitle: Bool = false) -> CGFloat {
         var added: CGFloat = 0
+        var titledSids = Set<String>()
         for a in list.prefix(2) {
+            let sid = a["sessionId"] as? String ?? ""
+            // 同一会话的审批卡只在首张上方放一行标题，避免多张卡片重复。
+            if showTitle, !sid.isEmpty, !titledSids.contains(sid), let s = byId[sid] {
+                stack.addArrangedSubview(makeJumpTitleButton(s, byId: byId))
+                titledSids.insert(sid)
+                added += 20
+            }
             let ui = a["ui"] as? String ?? "A"
             let tool = (a["toolName"] as? String ?? "工具").trimmingCharacters(in: .whitespacesAndNewlines)
-            let reasonText = (a["displayReason"] as? String ?? a["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isQuestion = a["isQuestion"] as? Bool ?? false
+            // 提问型审批的 reason 就是第一题题干，下方问题块会完整渲染，不重复显示。
+            let reasonText = isQuestion ? "" : (a["displayReason"] as? String ?? a["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let answered = a["answered"] as? Bool ?? false
             let badge = answered ? "✓ 已处理" : (ui == "B" ? "🔧 工具审批" : "⚠ 权限确认")
             stack.addArrangedSubview(addLabel(badge + " · " + tool, size: 11, weight: .semibold,
-                                              color: NSColor(calibratedRed: 0.95, green: 0.76, blue: 0.42, alpha: 1), maxWidth: W - 24))
+                                              color: NSColor(calibratedRed: 0.95, green: 0.76, blue: 0.42, alpha: 1), maxWidth: CW - 24))
             added += 24
             if !reasonText.isEmpty {
                 // 行数按内容自适应（上限 8 行），避免长审批理由被截成省略号看不到
                 let cap = 8
-                let n = approxLines(reasonText, size: 10, width: W - 24, cap: cap)
+                let n = approxLines(reasonText, size: 10, width: CW - 24, cap: cap)
                 let rl = addLabel(reasonText, size: 10, weight: .regular,
-                                  color: NSColor(calibratedWhite: 0.88, alpha: 1), maxWidth: W - 24, lines: n)
+                                  color: NSColor(calibratedWhite: 0.88, alpha: 1), maxWidth: CW - 24, lines: n)
                 rl.maximumNumberOfLines = n
                 rl.lineBreakMode = .byWordWrapping
                 stack.addArrangedSubview(rl)
@@ -728,139 +1319,97 @@ class Controller: NSObject {
         let offline = st["offline"] as? Bool ?? false
         let approvals = st["approvals"] as? [[String: Any]] ?? []
         let shownSessions = displaySessions(sessions)
+        let pending = buildPending(sessions, approvals)
+        userCollapsed = userCollapsed.filter { pending[$0.key] != nil }
         let sig = structSig(sessions, offline, approvals)
         if !force && sig == builtSig { return }
         builtSig = sig
+        if !collapsed { scrollY = scroll.contentView.bounds.origin.y }
         clear()
+        clearHeader()
+        let totalPending = pending.values.reduce(0) { $0 + $1.count }
+        let accSid = resolveExpandedSid(shownSessions, pending)
 
         let runningCount = sessions.filter { $0["running"] as? Bool ?? false }.count
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.spacing = 6
-        header.addArrangedSubview(addLabel(offline ? "DSH · 未连接" : (runningCount > 0 ? "DSH · \(runningCount) 个运行中" : "DSH · 空闲"),
-                                          size: 12, weight: .semibold,
-                                          color: offline ? stateColor("error") : NSColor(calibratedWhite: 0.95, alpha: 1)))
-        header.addArrangedSubview(headerButton(lockPosition ? "🔒" : "🔓", #selector(toggleLock)))
-        header.addArrangedSubview(headerButton("◐", #selector(cycleStyle)))
-        header.addArrangedSubview(headerButton("⇔", #selector(cycleWidth)))
-        header.addArrangedSubview(headerButton(collapsed ? "▸" : "▾", #selector(toggleCollapse)))
-        stack.addArrangedSubview(header)
-        var shown = 0
-        let limit = expanded ? sessions.count : 4
+        let titleLabel = addLabel(offline ? "DSH · 未连接" : (runningCount > 0 ? "DSH · \(runningCount) 个运行中" : "DSH · 空闲"),
+                                  size: 12, weight: .semibold,
+                                  color: offline ? stateColor("error") : NSColor(calibratedWhite: 0.95, alpha: 1))
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        headerStack.addArrangedSubview(titleLabel)
+        if totalPending > 0 { headerStack.addArrangedSubview(badgeView("⚠ \(totalPending)")) }
+        headerStack.addArrangedSubview(spacerView())
+        headerStack.addArrangedSubview(headerButton(lockPosition ? "🔒" : "🔓", #selector(toggleLock)))
+        headerStack.addArrangedSubview(headerButton("◐", #selector(cycleStyle)))
+        headerStack.addArrangedSubview(headerButton("⇔", #selector(cycleWidth)))
+        headerStack.addArrangedSubview(headerButton(collapsed ? "▸" : "▾", #selector(toggleCollapse)))
+        scroll.isHidden = collapsed
+        hintBar.isHidden = collapsed
+        hintBarHeightConstraint.constant = collapsed ? 0 : HINT_H
 
         if !collapsed {
+        // 默认态只把前 4 个会话放在可视区，但其余会话同样渲染进滚动文档，
+        // 这样「默认只显示 4 条」时滚动条也能滑动查看后面的会话。
+        let allSessions = orderedSessions(sessions)
+        let shownIds = Set(shownSessions.compactMap { $0["id"] as? String })
+        let extraSessions = expanded ? [] : allSessions.filter { !shownIds.contains($0["id"] as? String ?? "") }
+        let renderSessions = expanded ? allSessions : (shownSessions + extraSessions)
+        let renderIds = Set(renderSessions.compactMap { $0["id"] as? String })
+        hintTotalCount = sessions.count
+        let hidden = sessions.count - shownSessions.count
         // 审批按所属会话分组：卡片紧贴对应会话行，不再统一堆在最上方。
         // sessionId 缺失或对应会话未进入展示列表时，仍置顶兜底，避免漏显。
-        let shownIds = Set(shownSessions.compactMap { $0["id"] as? String })
         var approvalsBySid: [String: [[String: Any]]] = [:]
         var orphanApprovals: [[String: Any]] = []
         for a in approvals {
             let sid = a["sessionId"] as? String ?? ""
-            if sid.isEmpty || !shownIds.contains(sid) {
+            if sid.isEmpty || !renderIds.contains(sid) {
                 orphanApprovals.append(a)
             } else {
                 approvalsBySid[sid, default: []].append(a)
             }
         }
-        _ = renderApprovalCards(orphanApprovals, into: stack)
         let byId = sessionsById(sessions)
+        _ = renderApprovalCards(orphanApprovals, into: stack, byId: byId, showTitle: true)
 
-        for s in shownSessions {
+        for s in renderSessions {
             let sid = s["id"] as? String ?? ""
+            if let p = pending[sid], p.count > 0 {
+                // 有待办：摘要行 + 展开内容（meta / 审批卡 / 当前题）
+                let isOpen = showAllPending || sid == accSid
+                let row = makeSummaryRow(s, byId: byId, open: isOpen, count: p.count)
+                summaryRows[sid] = row
+                stack.addArrangedSubview(row)
+                if isOpen {
+                    let ml = addLabel(metaText(s), size: 10, weight: .regular,
+                                      color: stateColor(s["state"] as? String ?? "idle"), maxWidth: CW - 24)
+                    metaLabels[sid] = ml
+                    stack.addArrangedSubview(ml)
+                    let hasApprovals = !(approvalsBySid[sid] ?? []).isEmpty
+                    _ = renderApprovalCards(approvalsBySid[sid] ?? [], into: stack, byId: byId, showTitle: hasApprovals)
+                    renderQuestions(s, into: stack, showTitle: !hasApprovals, byId: byId)
+                }
+                continue
+            }
             // 该会话的审批卡片放在会话信息行上方，位置与所属会话一致。
             _ = renderApprovalCards(approvalsBySid[sid] ?? [], into: stack)
-            let qs = s["questions"] as? [[String: Any]] ?? []
 
-            if !qs.isEmpty && shown < limit {
-                // group by callId, render the first pending batch fully
-                var order: [String] = []
-                var groups: [String: [[String: Any]]] = [:]
-                for q in qs {
-                    let cid = q["callId"] as? String ?? ""
-                    if groups[cid] == nil { groups[cid] = []; order.append(cid) }
-                    groups[cid]!.append(q)
-                }
-                if let batchId = order.first, let items = groups[batchId] {
-                    let singleSimple = items.count == 1 && !(items[0]["multiSelect"] as? Bool ?? false)
-                    for (idx, q) in items.enumerated() {
-                        let qid = q["id"] as? String ?? ""
-                        let k = key(sid, batchId, qid)
-                        let sel = selections[k] ?? []
-                        let raw = (q["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        let prefix = items.count > 1 ? "\(idx + 1)/\(items.count) " : ""
-                        let head = addLabel("⚠ " + prefix + (raw.isEmpty ? "需要确认" : raw), size: 11, weight: .medium,
-                                            color: NSColor(calibratedRed: 0.95, green: 0.76, blue: 0.42, alpha: 1),
-                                            maxWidth: W - 24, lines: 2)
-                        stack.addArrangedSubview(head)
-                        for o in (q["options"] as? [[String: Any]] ?? []).prefix(5) {
-                            let label = o["label"] as? String ?? ""
-                            let b = OptionButton(title: (sel.contains(label) ? "✓ " : "") + label,
-                                                 target: self, action: #selector(optionClicked(_:)))
-                            b.sessionId = sid
-                            b.callId = batchId
-                            b.pendingKey = q["key"] as? String ?? ""
-                            b.questionId = qid
-                            b.label = label
-                            b.multi = q["multiSelect"] as? Bool ?? false
-                            b.immediate = singleSimple
-                            b.selected = sel.contains(label)
-                            styleOption(b)
-                            stack.addArrangedSubview(b)
-                        }
-                    }
-                    if !singleSimple {
-                        let sb = SubmitButton(title: "提交审批", target: self, action: #selector(submitClicked(_:)))
-                        sb.sessionId = sid
-                        sb.callId = batchId
-                        sb.pendingKey = items.first?["key"] as? String ?? ""
-                        sb.questionIds = items.map { $0["id"] as? String ?? "" }
-                        let ready = items.allSatisfy { !((selections[key(sid, batchId, $0["id"] as? String ?? "")] ?? []).isEmpty) }
-                        sb.isBordered = false
-                        sb.wantsLayer = true
-                        sb.layer?.backgroundColor = (ready ? NSColor(calibratedRed: 0.20, green: 0.55, blue: 0.38, alpha: 1)
-                                                          : NSColor(calibratedRed: 0.25, green: 0.27, blue: 0.30, alpha: 1)).cgColor
-                        sb.layer?.cornerRadius = 6
-                        sb.contentTintColor = NSColor(calibratedWhite: ready ? 0.98 : 0.6, alpha: 1)
-                        sb.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-                        sb.isEnabled = ready
-                        sb.heightAnchor.constraint(equalToConstant: 26).isActive = true
-                        sb.widthAnchor.constraint(equalToConstant: 110).isActive = true
-                        stack.addArrangedSubview(sb)
-                    }
-                }
-            }
-
-            if shown >= limit { break }
-            shown += 1
             let stt = s["state"] as? String ?? "idle"
-            let rawTitle = s["title"] as? String ?? "untitled"
-            let sidFull = s["id"] as? String ?? ""
-            let sidPrefix = String(sidFull.prefix(6))
             let parentId = s["parentId"] as? String ?? ""
             let parentTitle = s["parentTitle"] as? String ?? ""
             let agentName = s["agentName"] as? String ?? ""
-            let isChild = !parentId.isEmpty
-            // 只有「直接挂在主会话下」的子会话才缩进并只显示 agentName；
-            // 父不在列表、或父本身是子会话（多层）时按独立行处理，保留完整归属行。
-            let isGroupedChild = isChild && !isPrimarySession(s, byId: byId)
-            let indent: CGFloat = isGroupedChild ? 12 : 0
-            let labelWidth = W - 24 - indent
-            // 插件端在会话没有标题时会把 id 当标题回填（client.js: text(s.title) || id），
-            // 所以「标题 == id」和「标题是完整 UUID」都按未命名处理。
-            let isIdFallback = !sidFull.isEmpty && rawTitle == sidFull
-            let isUUID = rawTitle.range(of: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", options: .regularExpression) != nil
-            let title = (rawTitle.isEmpty || isUUID || isIdFallback) ? (sidPrefix.isEmpty ? "未命名会话" : "未命名会话 · \(sidPrefix)") : rawTitle
-            let tl = addLabel(isChild ? "↳ " + title : title, size: 12, weight: .semibold, color: NSColor(calibratedWhite: 0.95, alpha: 1), maxWidth: labelWidth)
+            let ti = sessionTitleInfo(s, byId: byId)
+            let labelWidth = CW - 24 - ti.indent
+            let tl = addLabel(ti.isChild ? "↳ " + ti.title : ti.title, size: 12, weight: .semibold, color: NSColor(calibratedWhite: 0.95, alpha: 1), maxWidth: labelWidth)
             let ml = addLabel(metaText(s), size: 10, weight: .regular, color: stateColor(stt), maxWidth: labelWidth)
             metaLabels[sid] = ml
             var rowViews: [NSView] = [tl]
-            if isGroupedChild {
+            if ti.isGroupedChild {
                 // 父行在同屏：只显示 agentName（空则不显示第二行）。
                 if !agentName.isEmpty {
                     rowViews.append(addLabel(agentName, size: 10, weight: .regular,
                                              color: NSColor(calibratedWhite: 0.6, alpha: 1), maxWidth: labelWidth))
                 }
-            } else if isChild {
+            } else if ti.isChild {
                 // 父标题缺失时用父 id 兜底；`session-<uuid>` 形式先去掉前缀再取前 6 位，
                 // 否则只会显示 "session" 这种没有辨识度的片段。
                 let pidBody = parentId.hasPrefix("session-") ? String(parentId.dropFirst(8)) : parentId
@@ -874,19 +1423,25 @@ class Controller: NSObject {
             rowViews.append(ml)
             let row = SessionRowView(views: rowViews)
             row.sessionId = sid
-            row.sessionTitle = title
-            if isGroupedChild { row.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 0) }
+            row.sessionTitle = ti.title
+            if ti.isGroupedChild { row.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 0) }
             row.orientation = .vertical
             row.alignment = .leading
             row.spacing = 2
-            row.widthAnchor.constraint(lessThanOrEqualToConstant: W - 20).isActive = true
+            row.widthAnchor.constraint(lessThanOrEqualToConstant: CW - 20).isActive = true
             stack.addArrangedSubview(row)
         }
-
-        let hidden = sessions.count - shownSessions.count
-        if !sessions.isEmpty, expanded || hidden > 0 {
-            let hint = expanded ? "收起（共 \(sessions.count) 个会话）" : "还有 \(hidden) 个会话未显示 · 点击展开"
-            stack.addArrangedSubview(hintButton(hint, #selector(toggleExpanded)))
+        // 底部提示行固定在 scroll 下方：默认态按当前滚动位置显示未显示数量，展开态显示「收起」。
+        // 会话未超出 4 条且无待办时不显示提示行（与加滚动条前一致）。
+        let showHint = !sessions.isEmpty && (expanded || hidden > 0 || totalPending > 0)
+        hintBar.isHidden = !showHint
+        hintBarHeightConstraint.constant = showHint ? HINT_H : 0
+        if showHint {
+            let hint = expanded ? "收起（共 \(sessions.count) 个会话）"
+                                : "还有 \(hidden) 个会话未显示 · 点击展开"
+            buildHintBar(hint, totalPending: totalPending)
+        } else {
+            clearHintBar()
         }
 
         if sessions.isEmpty {
@@ -897,19 +1452,39 @@ class Controller: NSObject {
            Date().timeIntervalSince1970 - at / 1000 < 8, (r["ok"] as? Bool) != true {
             stack.addArrangedSubview(addLabel("审批发送失败", size: 11, weight: .semibold, color: stateColor("error")))
             stack.addArrangedSubview(addLabel(String((r["message"] as? String ?? "发送失败").prefix(140)), size: 9,
-                                              weight: .regular, color: stateColor("error"), maxWidth: W - 24, lines: 2))
+                                              weight: .regular, color: stateColor("error"), maxWidth: CW - 24, lines: 2))
         }
         } // end if !collapsed
 
-        // 用真实布局高度决定窗口尺寸，避免手算 ROW_H 偏大导致底部留白。
-        // 必须先布局 stack 再取 fittingSize；收起态保留一个 header 的高度。
+        // 用真实布局高度决定窗口尺寸，避免手算 ROW_H 偏大导致底部留白；
+        // 默认态窗口只容纳前 4 条会话 + 底部提示行，展开态高度封顶，超出部分由 scroll 承载。
+        stackWidthConstraint.constant = CW
         host.layoutSubtreeIfNeeded()
-        let measured = collapsed ? HEADER_H + 16 : stack.fittingSize.height + 20
-        let newH = max(HEADER_H + 16, min(measured, (NSScreen.main?.visibleFrame.height ?? 900) - 40))
+        let docH = collapsed ? 0 : stack.fittingSize.height
+        var visibleDocH = docH
+        if !expanded {
+            // 从顶部累加到第 4 条会话行底部（含其审批卡/问题块），得到默认可视区高度。
+            var acc = stack.edgeInsets.top
+            var rows = 0
+            for v in stack.arrangedSubviews {
+                acc += v.frame.height
+                if v is SessionRowView {
+                    rows += 1
+                    if rows >= shownSessions.count { break }
+                }
+                acc += stack.spacing
+            }
+            acc += stack.edgeInsets.bottom
+            // 底部再多留一行会话标题的长度，让窗口下沿更舒展。
+            visibleDocH = min(docH, acc + TITLE_H)
+        }
+        let measured = collapsed ? HEADER_H + 16 : 8 + HEADER_H + visibleDocH + hintBarHeightConstraint.constant + 4
+        let cap = min((NSScreen.main?.visibleFrame.height ?? 900) * 0.5, MAX_WINDOW_H)
+        let newH = max(HEADER_H + 16, min(measured, cap))
         if !collapsed { expandedH = newH }
         let topY = win.frame.maxY
         isRepositioning = true
-        stackWidthConstraint.constant = W
+        docView.frame = NSRect(x: 0, y: 0, width: CW, height: docH)
         win.setContentSize(NSSize(width: W, height: newH))
         host.frame = NSRect(x: 0, y: 0, width: W, height: newH)
         if let scr = NSScreen.main, !keepPosition {
@@ -950,6 +1525,10 @@ class Controller: NSObject {
             win.setFrameOrigin(NSPoint(x: x, y: y))
         }
         isRepositioning = false
+        host.layoutSubtreeIfNeeded()
+        if !collapsed { applyScroll(docH: docH) }
+        updateHintCount()
+        scrollAlign = nil
     }
 
     func tick() {

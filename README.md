@@ -2,7 +2,6 @@
 
 在 macOS 桌面放一个**全局常驻**的小窗，显示 DSH 中正在运行的会话与进度，并在需要审批/确认时直接弹卡代答。
 
-- **与敲敲猫（TYPINCAT）完全解耦**：无需安装敲敲猫，不读/写敲敲猫任何状态。
 - **真正的全局悬浮**：原生独立窗口（`level=.floating` + `canJoinAllSpaces`），DSH 切后台、最小化、被其它窗口遮挡时依然可见。DSH Web 插件面板做不到这点，所以保留原生悬浮窗 + 插件桥接的混合架构。
 - **DSH 存活即显示**：检测到 DSH 进程（bundle id `com.deepseek.dsh`）运行时显示，退出则隐藏，再次打开自动恢复。
 - **零第三方 Python 依赖**：全部脚本纯 Python 标准库；审批采集/代答在浏览器插件内完成，不需要 zstd / HMAC 外部脚本。
@@ -58,7 +57,7 @@ python3 install.py               # 正式安装
 
 安装脚本自动完成：
 1. `swiftc` 编译悬浮窗；
-2. 把运行文件复制到 `~/Library/Application Support/dsh-session-overlay/`（**不在敲敲猫目录下**）；
+2. 把运行文件复制到 `~/Library/Application Support/dsh-session-overlay/`；
 3. 把 `dsh-session-jump` 插件以软链装进当前 DSH profile，并修改其 `package.json`（只增改插件项，备份为 `.bak-dsh-overlay`，不整份覆盖）；
 4. 生成并加载 `~/Library/LaunchAgents/com.local.dsh-session-overlay.plist`，让 bridge 常驻。
 
@@ -103,17 +102,10 @@ uiWorkspace.openSession(id) <──GET /pending── <── jump-request.json�
 - **采集与代答都在插件 client（浏览器渲染进程）**：DSH 的 `ctx.sessions` / `uiSession.sessionStatus` / `PendingApproval.answer` / `PendingQuestion.answer` 只存在于渲染进程，Node host 没有这些服务。
 - **B 类是独立通道**：`dsh-ntr` 插件用 `ctx.connection.fetch.register('/api/acp/stream')` + `rpc.handle('/acp')` 自建审批 ledger，与 DSH 原生 `sessionStatus` 互不镜像。client 用 `EventSource` 订阅其 SSE 事件（`permission/request`/`resolved`/`synced`/`expired`），代答走 `/acp/permission/respond`。**注意**：`permission/request` 等事件不在 DSH app.asar 里，而在 dsh-ntr 插件目录。
 - **Node host 只做文件桥**：把 client 推来的 state 写盘、把 overlay 写的 action 暴露给 client、回写 action-result。
-- **bridge.py 退居保活**：检测到插件心跳（`plugin-mode.flag`，5s 内）就让出采集/代答，只负责保活 overlay；插件停了自动恢复旧的外部采集作为 fallback。
+- **bridge.py 退居保活**：检测到插件心跳（`plugin-mode.flag`，15s 内）就让出采集/代答，只负责保活 overlay；心跳刚断时另有宽限期保留插件写好的非空状态，避免被空采集覆盖；插件持续停止后自动恢复旧的外部采集作为 fallback。
 - **全局显示**：overlay 是原生 `level=.floating` 窗口，加 DSH 进程存活检测——DSH 开着就显示（无论前后台），退出就隐藏。
 
-所有路径由环境变量 `DSH_OVERLAY_HOME` 决定（安装脚本写入 LaunchAgent），不绑定敲敲猫。鉴权协议内联在 [src/dsh_auth.py](src/dsh_auth.py)，不依赖你机器上的 `~/bin/dsh-session-rename.py`（仅 fallback 模式用到）。
-
-## 与敲敲猫的关系
-
-历史上悬浮窗曾作为敲敲猫的旁挂小窗。现已**完全解耦**：
-- 不修改敲敲猫二进制/包；
-- 不写敲敲猫的 `claude-signal.txt`；
-- 即使敲敲猫未安装、未运行，悬浮窗照常工作。
+所有路径由环境变量 `DSH_OVERLAY_HOME` 决定（安装脚本写入 LaunchAgent）。鉴权协议内联在 [src/dsh_auth.py](src/dsh_auth.py)，不依赖你机器上的 `~/bin/dsh-session-rename.py`（仅 fallback 模式用到）。
 
 ## 已知限制
 

@@ -61,9 +61,10 @@ import dsh_auth  # noqa: E402
 STALE_MS = 120000
 POLL_SEC = 1.0
 REFRESH_FLAG = os.path.join(BASE, "refresh.flag")
-# 插件模式开关：client 心跳写时间戳；新鲜(<5s)时 bridge 让出采集/写state/读action。
+# 插件模式开关：client 心跳写时间戳；新鲜(<15s)时 bridge 让出采集/写state/读action。
+# 容忍渲染进程忙时 400ms tick 的抖动，避免 bridge 抢写空状态覆盖插件会话。
 PLUGIN_FLAG = os.path.join(BASE, "plugin-mode.flag")
-PLUGIN_FLAG_STALE = 5
+PLUGIN_FLAG_STALE = 15
 HOLDS = {"start": 0.0, "work": 1.5, "ask": 2.0, "done": 3.0, "fail": 1.0, "end": 5.0}
 
 _HELPERS = None
@@ -120,6 +121,18 @@ def plugin_active():
         age = time.time() - os.path.getmtime(PLUGIN_FLAG)
         return age < PLUGIN_FLAG_STALE
     except OSError:
+        return False
+
+
+def plugin_state_grace():
+    """插件心跳刚断的宽限期内，不让它刚写好的非空状态被空采集覆盖。"""
+    try:
+        grace = PLUGIN_FLAG_STALE + 20
+        flag_age = time.time() - os.path.getmtime(PLUGIN_FLAG)
+        st = read_json(STATE_FILE) or {}
+        st_age = time.time() - (st.get("writeTime") or 0) / 1000.0
+        return flag_age < grace and st_age < grace and bool(st.get("sessions"))
+    except (OSError, TypeError):
         return False
 
 
@@ -519,8 +532,10 @@ def collect():
         s["token_growth"] = max(0, s.get("tokens", 0) - rec["first_tokens"])
 
     primary = sessions[0] if sessions else None
+    # offline 表示「采集通道断连」而非「无会话」：overlay 仅在 DSH 进程存活时显示，
+    # 采不到会话只代表空闲；真正的断连由插件 collect() 在拿不到 sessions 服务时上报。
     return {"source": source, "port": port, "sessions": sessions,
-            "primary": primary, "offline": not sessions, "approvals": snapshot_approvals()}
+            "primary": primary, "offline": False, "approvals": snapshot_approvals()}
 
 
 def decide_word(primary, approvals=None):
@@ -673,7 +688,14 @@ def run():
                         log("plugin-mode: 让出采集/代答，仅保活 overlay")
                 else:
                     tail_approval_logs()
-                    data = commit(collect())
+                    data = collect()
+                    if not data["sessions"] and plugin_state_grace():
+                        # 插件心跳刚断或采集瞬间为空：保留插件状态，不回退成空列表
+                        handle_action()
+                        spawn_overlay()
+                        time.sleep(POLL_SEC)
+                        continue
+                    data = commit(data)
                     handle_action()
                     spawn_overlay()
                     p = data.get("primary") or {}
