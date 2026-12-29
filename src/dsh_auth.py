@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 DSH_HOME = os.environ.get("DSH_HOME") or os.path.expanduser("~/.dsh")
@@ -63,11 +64,66 @@ def detect_port(explicit=None, host="127.0.0.1"):
     return DEFAULT_PORTS[0]
 
 
-def make_cookie(authority, secret, days=1):
-    name = "dsh-auth-" + b64url(hashlib.sha256(authority.encode()).digest())
+COOKIE_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cookie-cache.json")
+_COOKIE_CACHE = None
+_CACHE_MARGIN_MS = 60000
+
+
+def _cache_key(authority, secret, days):
+    return "%s|%d|%s" % (authority, days, hashlib.sha256(secret).hexdigest()[:16])
+
+
+def _load_cache():
+    global _COOKIE_CACHE
+    if _COOKIE_CACHE is not None:
+        return _COOKIE_CACHE
+    cache = {}
     now = int(time.time() * 1000)
+    try:
+        with open(COOKIE_CACHE_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict):
+            for key, item in data.items():
+                if (isinstance(item, dict) and isinstance(item.get("expiresAt"), int)
+                        and isinstance(item.get("cookie"), str)
+                        and item["expiresAt"] - _CACHE_MARGIN_MS > now):
+                    cache[key] = (item["expiresAt"], item["cookie"])
+    except (OSError, ValueError):
+        pass
+    _COOKIE_CACHE = cache
+    return cache
+
+
+def _save_cache(cache):
+    now = int(time.time() * 1000)
+    data = {key: {"expiresAt": value[0], "cookie": value[1]}
+            for key, value in cache.items() if value[0] - _CACHE_MARGIN_MS > now}
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(COOKIE_CACHE_FILE), prefix=".cookie-cache.tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, separators=(",", ":"))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, COOKIE_CACHE_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def make_cookie(authority, secret, days=1):
+    """复用同一 authority 的 Cookie（持久化跨进程），避免每次生成新 nonce 导致 host 端凭据台账膨胀。"""
+    name = "dsh-auth-" + b64url(hashlib.sha256(authority.encode()).digest())
+    cache = _load_cache()
+    key = _cache_key(authority, secret, days)
+    now = int(time.time() * 1000)
+    cached = cache.get(key)
+    if cached and cached[0] - _CACHE_MARGIN_MS > now:
+        return cached[1]
+    expires_at = now + days * 86400 * 1000
     payload = {"version": 1, "authority": authority,
-               "issuedAt": now, "expiresAt": now + days * 86400 * 1000}
+               "issuedAt": now, "expiresAt": expires_at}
     body = b64url(json.dumps(payload, separators=(",", ":")).encode())
     sig = b64url(hmac.new(secret, body.encode(), hashlib.sha256).digest())
-    return "%s=v1.%s.%s" % (name, body, sig)
+    cookie = "%s=v1.%s.%s" % (name, body, sig)
+    cache[key] = (expires_at, cookie)
+    _save_cache(cache)
+    return cookie
